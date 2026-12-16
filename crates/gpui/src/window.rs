@@ -804,7 +804,6 @@ pub(crate) struct DeferredDraw {
 pub(crate) struct ElementStateSlot {
     pub(crate) key: (GlobalElementId, TypeId),
     value: CheckoutSlot<ElementStateBox>,
-    last_used_frame: u64,
     owner: FrameRecordId,
 }
 
@@ -850,6 +849,7 @@ pub(crate) struct FrameOracleSnapshot {
 /// Snapshot of prepaint progress for [`Window::transact`] rollback.
 struct PrepaintCheckpoint {
     records: FrameRecordsCheckpoint,
+    dispatch_updates: usize,
     active_deferred_draws: usize,
     focus: Option<FocusId>,
     line_layout_index: LineLayoutIndex,
@@ -860,6 +860,7 @@ impl PrepaintCheckpoint {
     fn begin(window: &mut Window) -> Self {
         Self {
             records: window.rendered_frame.records.checkpoint(),
+            dispatch_updates: window.rendered_frame.dispatch_tree.pending_updates_len(),
             active_deferred_draws: window.rendered_frame.active_deferred_draws.len(),
             focus: window.rendered_frame.focus,
             line_layout_index: window.text_system.layout_index(),
@@ -873,6 +874,7 @@ impl PrepaintCheckpoint {
     fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
         let Self {
             records,
+            dispatch_updates,
             active_deferred_draws,
             focus,
             line_layout_index,
@@ -893,6 +895,10 @@ impl PrepaintCheckpoint {
         window
             .rendered_frame
             .dispatch_tree
+            .truncate_pending_updates(dispatch_updates);
+        window
+            .rendered_frame
+            .dispatch_tree
             .free_nodes(freed.dispatch_nodes);
         for dd_id in freed.deferred_draws {
             window.rendered_frame.deferred_draws.remove(dd_id);
@@ -901,14 +907,14 @@ impl PrepaintCheckpoint {
             .rendered_frame
             .records
             .extend_layout_scopes(freed.layout_scopes);
-        for (state_id, prev_gen) in freed.rolled_back_element_states.into_iter().rev() {
+        for (state_id, prev_owner) in freed.rolled_back_element_states.into_iter().rev() {
             if let Some(slot) = window.rendered_frame.element_states.get_mut(state_id) {
-                slot.last_used_frame = prev_gen;
+                slot.owner = prev_owner;
             }
-            window.rolled_back_element_states.push(state_id);
         }
         window
-            .rolled_back_element_states
+            .freed_records
+            .element_states
             .extend(freed.element_states);
         window
             .rendered_frame
@@ -1233,6 +1239,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -1243,7 +1250,6 @@ pub struct Window {
     image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     freed_records: FreedRecords,
-    rolled_back_element_states: Vec<ElementStateId>,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
@@ -2454,12 +2460,12 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             freed_records: FreedRecords::default(),
-            rolled_back_element_states: Vec::new(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
@@ -2540,17 +2546,11 @@ impl Window {
     }
 
     fn mark_view_dirty(&mut self, view_id: EntityId) {
-        // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
-        for view_id in self
-            .rendered_frame
-            .dispatch_tree
-            .view_path_reversed(view_id)
-        {
-            if !self.dirty_views.insert(view_id) {
-                break;
-            }
-        }
+        self.dirty_views.extend(
+            self.rendered_frame
+                .dispatch_tree
+                .view_path_reversed(view_id),
+        );
     }
 
     pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
@@ -3763,13 +3763,13 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .focusable_node_id(focus_handle.id)
-            .is_some_and(|node_id| self.is_action_available_on_node(action, node_id, cx))
+            .is_some_and(|node_id| self.is_action_available_on_node(action, Some(node_id), cx))
     }
 
     fn is_action_available_on_node(
         &self,
         action: &dyn Action,
-        node_id: DispatchNodeId,
+        node_id: Option<DispatchNodeId>,
         cx: &App,
     ) -> bool {
         self.rendered_frame
@@ -3888,7 +3888,7 @@ impl Window {
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
-        self.rolled_back_element_states.clear();
+        self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
         if !cx.mode.skip_drawing() {
@@ -4031,25 +4031,26 @@ impl Window {
     }
 
     fn sweep_freed_records(&mut self, prev_root: FrameRecordId) {
-        let current_gen = self.rendered_frame.records.generation();
-        self.freed_records.clear();
         self.rendered_frame
             .records
             .finish_frame(prev_root, &mut self.freed_records);
         self.rendered_frame
             .dispatch_tree
+            .clear_paint_state(self.freed_records.cleared_paint_dispatch_nodes.drain(..));
+        self.rendered_frame
+            .dispatch_tree
             .free_nodes(self.freed_records.dispatch_nodes.drain(..));
+        let root_dispatch = self
+            .rendered_frame
+            .records
+            .first_dispatch_node(self.rendered_frame.records.root());
+        self.rendered_frame.dispatch_tree.publish(root_dispatch);
         for dd_id in self.freed_records.deferred_draws.drain(..) {
             self.rendered_frame.deferred_draws.remove(dd_id);
         }
-        for id in self
-            .freed_records
-            .element_states
-            .drain(..)
-            .chain(self.rolled_back_element_states.drain(..))
-        {
+        for id in self.freed_records.element_states.drain(..) {
             if let Some(slot) = self.rendered_frame.element_states.get(id)
-                && slot.last_used_frame != current_gen
+                && self.rendered_frame.records.get(slot.owner).is_none()
             {
                 let slot = self.rendered_frame.element_states.remove(id).unwrap();
                 if let Some(entries) = self.rendered_frame.element_state_ids.get_mut(&slot.key.0) {
@@ -4184,8 +4185,9 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
-        self.prepaint_deferred_draws(cx);
+        self.prepaint_deferred_draws(0, cx);
 
+        let overlay_deferred_start = self.rendered_frame.active_deferred_draws.len();
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
@@ -4204,6 +4206,7 @@ impl Window {
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
+        self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
@@ -4218,7 +4221,7 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
-        self.paint_deferred_draws(cx);
+        self.paint_deferred_draws(0..overlay_deferred_start, cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
@@ -4227,6 +4230,10 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
+        self.paint_deferred_draws(
+            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
+            cx,
+        );
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -4331,7 +4338,7 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+    fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
@@ -4339,7 +4346,7 @@ impl Window {
         // may register nested deferred draws (either fresh or via reused records).
         // Each deferred draw owns a standalone FrameRecord, which is attached to
         // the root in global priority order once all rounds complete.
-        let mut round_start = 0;
+        let mut round_start = start_ix;
         let mut depth = 0;
         loop {
             let round_end = self.rendered_frame.active_deferred_draws.len();
@@ -4350,44 +4357,31 @@ impl Window {
             assert!(depth < 10, "Exceeded maximum (10) deferred depth");
             depth += 1;
 
-            // Sort this round by priority.
-            let mut round_ids: SmallVec<[DeferredDrawId; 8]> =
-                self.rendered_frame.active_deferred_draws[round_start..round_end]
-                    .iter()
-                    .copied()
-                    .collect();
-            round_ids.sort_by_key(|&id| self.rendered_frame.deferred_draws[id].priority);
+            let deferred_draws = &self.rendered_frame.deferred_draws;
+            self.rendered_frame.active_deferred_draws[round_start..round_end]
+                .sort_by_key(|&id| deferred_draws[id].priority);
 
-            for draw_id in round_ids {
-                let (
-                    element,
-                    parent_node,
-                    current_view,
-                    rem_size,
-                    absolute_offset,
-                    content_mask,
-                    record,
-                ) = {
-                    let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                    self.element_id_stack
-                        .clone_from(&deferred_draw.element_id_stack);
-                    self.text_style_stack
-                        .clone_from(&deferred_draw.text_style_stack);
-                    (
-                        deferred_draw.element.take(),
-                        deferred_draw.parent_node,
-                        deferred_draw.current_view,
-                        deferred_draw.rem_size,
-                        deferred_draw.absolute_offset,
-                        deferred_draw.content_mask,
-                        deferred_draw.record,
-                    )
-                };
-                self.rendered_frame
-                    .dispatch_tree
-                    .set_active_node(parent_node);
-
+            for index in round_start..round_end {
+                let draw_id = self.rendered_frame.active_deferred_draws[index];
+                let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
+                    let (parent_node, current_view, rem_size, absolute_offset, content_mask) = {
+                        let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                        self.element_id_stack
+                            .clone_from(&deferred_draw.element_id_stack);
+                        self.text_style_stack
+                            .clone_from(&deferred_draw.text_style_stack);
+                        (
+                            deferred_draw.parent_node,
+                            deferred_draw.current_view,
+                            deferred_draw.rem_size,
+                            deferred_draw.absolute_offset,
+                            deferred_draw.content_mask,
+                        )
+                    };
+                    self.rendered_frame
+                        .dispatch_tree
+                        .set_active_node(parent_node);
                     let layout_start = self.text_system.layout_index();
                     let record_id = self.rendered_frame.records.begin_standalone_prepaint();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
@@ -4401,7 +4395,7 @@ impl Window {
                             });
                         });
                     });
-                    self.rendered_frame.records.end_prepaint();
+                    self.rendered_frame.records.end_record();
                     let prepaint_layouts = (
                         self.rendered_frame.records.generation(),
                         layout_start..self.text_system.layout_index(),
@@ -4411,54 +4405,29 @@ impl Window {
                     deferred_draw.prepaint_layouts = prepaint_layouts;
                     deferred_draw.accessed_entities = accessed_entities;
                     deferred_draw.element = Some(element);
+                    self.element_id_stack.clear();
+                    self.text_style_stack.clear();
                 } else {
-                    let record_id = record.expect("reused deferred draw must have a record");
+                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                    let record_id = deferred_draw
+                        .record
+                        .expect("reused deferred draw must have a record");
+                    let parent_node = deferred_draw.parent_node;
+                    cx.replay_accessed_entities(&deferred_draw.accessed_entities);
                     self.rendered_frame.records.mark_used(record_id);
-                    if let Some(root_dispatch) = self
-                        .rendered_frame
-                        .records
-                        .get(record_id)
-                        .and_then(|rec| rec.dispatch_nodes.first().copied())
-                    {
-                        self.rendered_frame
-                            .dispatch_tree
-                            .set_parent(root_dispatch, Some(parent_node));
-                        if self.rendered_frame.focus.is_none()
-                            && let Some(focus_id) = self.focus
-                            && self
-                                .rendered_frame
-                                .dispatch_tree
-                                .focus_is_within(focus_id, root_dispatch)
-                        {
-                            self.rendered_frame.focus = Some(focus_id);
-                        }
-                    }
-                    let mut layouts = self.rendered_frame.deferred_draws[draw_id]
-                        .prepaint_layouts
-                        .clone();
-                    cx.replay_accessed_entities(
-                        &self.rendered_frame.deferred_draws[draw_id].accessed_entities,
-                    );
-                    self.reuse_line_layouts(&mut layouts);
-                    self.rendered_frame.deferred_draws[draw_id].prepaint_layouts = layouts;
-                    self.rendered_frame.records.deferred_draws_in(
-                        record_id,
-                        &mut self.rendered_frame.active_deferred_draws,
-                    );
+                    self.attach_reused_prepaint_subtree(record_id, Some(parent_node));
                 }
             }
 
-            self.element_id_stack.clear();
-            self.text_style_stack.clear();
             round_start = round_end;
         }
 
-        // Attach all active deferred draw records to the root in global priority
+        // Attach this batch's active deferred draw records to the root in priority
         // order so hit-testing, tooltips, and native views respect priority directly.
-        self.rendered_frame
-            .active_deferred_draws
-            .sort_by_key(|&id| self.rendered_frame.deferred_draws[id].priority);
-        for index in 0..self.rendered_frame.active_deferred_draws.len() {
+        let deferred_draws = &self.rendered_frame.deferred_draws;
+        self.rendered_frame.active_deferred_draws[start_ix..]
+            .sort_by_key(|&id| deferred_draws[id].priority);
+        for index in start_ix..self.rendered_frame.active_deferred_draws.len() {
             let draw_id = self.rendered_frame.active_deferred_draws[index];
             let record_id = self.rendered_frame.deferred_draws[draw_id]
                 .record
@@ -4467,40 +4436,31 @@ impl Window {
         }
     }
 
-    fn paint_deferred_draws(&mut self, cx: &mut App) {
+    fn paint_deferred_draws(&mut self, range: Range<usize>, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
-        let active = mem::take(&mut self.rendered_frame.active_deferred_draws);
-        for &draw_id in &active {
-            let (
-                element,
-                parent_node,
-                current_view,
-                content_mask,
-                rem_size,
-                record_id,
-                mut paint_layouts,
-            ) = {
-                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                self.element_id_stack
-                    .clone_from(&deferred_draw.element_id_stack);
-                (
-                    deferred_draw.element.take(),
-                    deferred_draw.parent_node,
-                    deferred_draw.current_view,
-                    deferred_draw.content_mask,
-                    deferred_draw.rem_size,
-                    deferred_draw
-                        .record
-                        .expect("prepainted deferred draw must have a record"),
-                    deferred_draw.paint_layouts.clone(),
-                )
-            };
-            self.rendered_frame
-                .dispatch_tree
-                .set_active_node(parent_node);
+        for index in range {
+            let draw_id = self.rendered_frame.active_deferred_draws[index];
+            let element = self.rendered_frame.deferred_draws[draw_id].element.take();
+            let record_id = self.rendered_frame.deferred_draws[draw_id]
+                .record
+                .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
+                let (parent_node, current_view, content_mask, rem_size) = {
+                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                    self.element_id_stack
+                        .clone_from(&deferred_draw.element_id_stack);
+                    (
+                        deferred_draw.parent_node,
+                        deferred_draw.current_view,
+                        deferred_draw.content_mask,
+                        deferred_draw.rem_size,
+                    )
+                };
+                self.rendered_frame
+                    .dispatch_tree
+                    .set_active_node(parent_node);
                 let layout_start = self.text_system.layout_index();
                 let accessed_entities = self.record_paint(record_id, |window| {
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
@@ -4521,13 +4481,21 @@ impl Window {
                 let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                 deferred_draw.accessed_entities.extend(accessed_entities);
                 deferred_draw.paint_layouts = paint_layouts;
+                self.element_id_stack.clear();
             } else {
-                self.reuse_paint_record(record_id, &mut paint_layouts);
-                self.rendered_frame.deferred_draws[draw_id].paint_layouts = paint_layouts;
+                let (mut prepaint_layouts, mut paint_layouts) = {
+                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                    (
+                        deferred_draw.prepaint_layouts.clone(),
+                        deferred_draw.paint_layouts.clone(),
+                    )
+                };
+                self.reuse_paint_record(record_id, &mut prepaint_layouts, &mut paint_layouts);
+                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
+                deferred_draw.prepaint_layouts = prepaint_layouts;
+                deferred_draw.paint_layouts = paint_layouts;
             }
         }
-        self.rendered_frame.active_deferred_draws = active;
-        self.element_id_stack.clear();
     }
 
     #[inline]
@@ -4537,7 +4505,7 @@ impl Window {
     ) -> (FrameRecordId, R) {
         let id = self.rendered_frame.records.begin_prepaint();
         let result = f(self);
-        self.rendered_frame.records.end_prepaint();
+        self.rendered_frame.records.end_record();
         (id, result)
     }
 
@@ -4549,7 +4517,7 @@ impl Window {
     ) -> R {
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
-        self.rendered_frame.records.end_paint();
+        self.rendered_frame.records.end_record();
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
                 .records
@@ -4558,19 +4526,18 @@ impl Window {
         result
     }
 
-    pub(super) fn reuse_prepaint_record(
+    pub(super) fn reuse_prepaint_record(&mut self, id: FrameRecordId) {
+        self.rendered_frame.records.reuse_prepaint(id);
+        let parent = self.rendered_frame.dispatch_tree.active_node_id();
+        self.attach_reused_prepaint_subtree(id, parent);
+    }
+
+    fn attach_reused_prepaint_subtree(
         &mut self,
         id: FrameRecordId,
-        layouts: &mut (u64, Range<LineLayoutIndex>),
+        parent: Option<DispatchNodeId>,
     ) {
-        self.rendered_frame.records.reuse_prepaint(id);
-        if let Some(root_dispatch) = self
-            .rendered_frame
-            .records
-            .get(id)
-            .and_then(|record| record.dispatch_nodes.first().copied())
-        {
-            let parent = self.rendered_frame.dispatch_tree.active_node_id();
+        if let Some(root_dispatch) = self.rendered_frame.records.first_dispatch_node(id) {
             self.rendered_frame
                 .dispatch_tree
                 .set_parent(root_dispatch, parent);
@@ -4587,13 +4554,65 @@ impl Window {
         self.rendered_frame
             .records
             .deferred_draws_in(id, &mut self.rendered_frame.active_deferred_draws);
-        self.reuse_line_layouts(layouts);
+    }
+
+    pub(super) fn outer_groups_match(&self, id: FrameRecordId) -> bool {
+        let cur_depth = self.rendered_frame.records.depth() as u32;
+        self.rendered_frame.records.outer_groups_match(
+            id,
+            cur_depth,
+            &|hitbox_id| hitbox_id.is_hovered(self),
+            &|name| {
+                self.prepaint_group_hover
+                    .iter()
+                    .rev()
+                    .find(|(group, _)| group == name)
+                    .map(|(_, contains_mouse)| *contains_mouse)
+            },
+        )
+    }
+
+    pub(super) fn rebind_reused_outer_groups(
+        &mut self,
+        id: FrameRecordId,
+        entity_id: EntityId,
+        cx: &App,
+    ) {
+        let cur_depth = self.rendered_frame.records.depth() as u32;
+        let mut hover_changed = false;
+        let mut min_outer_depth: Option<u32> = None;
+        self.rendered_frame.records.rebind_outer_groups(
+            id,
+            cur_depth,
+            &mut |name, cell, was_hovered, push_depth| {
+                if push_depth < cur_depth {
+                    min_outer_depth =
+                        Some(min_outer_depth.map_or(push_depth, |min| min.min(push_depth)));
+                }
+                if let Some(hitbox_id) = crate::elements::GroupHitboxes::current_hitbox(name, cx) {
+                    cell.set(hitbox_id);
+                    if hitbox_id.is_hovered(self) != was_hovered {
+                        hover_changed = true;
+                    }
+                }
+            },
+        );
+        if let Some(depth) = min_outer_depth {
+            self.rendered_frame
+                .records
+                .mark_ancestors_have_outer_groups(depth as usize);
+        }
+        if hover_changed {
+            self.mark_view_dirty(entity_id);
+            self.request_animation_frame();
+        }
     }
 
     pub(super) fn reuse_paint_record(
         &mut self,
         id: FrameRecordId,
-        layouts: &mut (u64, Range<LineLayoutIndex>),
+        prepaint_layouts: &mut (u64, Range<LineLayoutIndex>),
+        paint_layouts: &mut (u64, Range<LineLayoutIndex>),
     ) {
         self.rendered_frame.records.reuse_paint(id);
         if self.rendered_frame.records.is_at_root() {
@@ -4601,7 +4620,8 @@ impl Window {
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
         }
-        self.reuse_line_layouts(layouts);
+        self.reuse_line_layouts(prepaint_layouts);
+        self.reuse_line_layouts(paint_layouts);
     }
 
     fn reuse_line_layouts(&mut self, layouts: &mut (u64, Range<LineLayoutIndex>)) {
@@ -6767,36 +6787,36 @@ impl Window {
         event: &dyn Any,
         cx: &mut App,
     ) {
-        let Some((mut listeners, children)) =
+        let Some((mut listeners, child_count)) =
             self.rendered_frame.records.take_mouse_listeners(record_id)
         else {
             return;
         };
         let mut start = 0;
-        for (child_id, offset) in children {
-            let end = offset.min(listeners.len());
-            for listener in &mut listeners[start..end] {
-                listener(event, DispatchPhase::Capture, self, cx);
+        'dispatch: {
+            for child_ix in 0..child_count {
+                let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix)
+                else {
+                    break 'dispatch;
+                };
+                let end = (child.offset as usize).min(listeners.len());
+                for listener in &mut listeners[start..end] {
+                    listener(event, DispatchPhase::Capture, self, cx);
+                    if !cx.is_propagating() {
+                        break 'dispatch;
+                    }
+                }
+                start = end;
+                self.dispatch_mouse_listeners_capture(child.record, event, cx);
                 if !cx.is_propagating() {
-                    self.rendered_frame
-                        .records
-                        .restore_mouse_listeners(record_id, listeners);
-                    return;
+                    break 'dispatch;
                 }
             }
-            start = end;
-            self.dispatch_mouse_listeners_capture(child_id, event, cx);
-            if !cx.is_propagating() {
-                self.rendered_frame
-                    .records
-                    .restore_mouse_listeners(record_id, listeners);
-                return;
-            }
-        }
-        for listener in &mut listeners[start..] {
-            listener(event, DispatchPhase::Capture, self, cx);
-            if !cx.is_propagating() {
-                break;
+            for listener in &mut listeners[start..] {
+                listener(event, DispatchPhase::Capture, self, cx);
+                if !cx.is_propagating() {
+                    break;
+                }
             }
         }
         self.rendered_frame
@@ -6810,36 +6830,36 @@ impl Window {
         event: &dyn Any,
         cx: &mut App,
     ) {
-        let Some((mut listeners, children)) =
+        let Some((mut listeners, child_count)) =
             self.rendered_frame.records.take_mouse_listeners(record_id)
         else {
             return;
         };
         let mut end = listeners.len();
-        for (child_id, offset) in children.into_iter().rev() {
-            let start = offset.min(end);
-            for listener in listeners[start..end].iter_mut().rev() {
-                listener(event, DispatchPhase::Bubble, self, cx);
+        'dispatch: {
+            for child_ix in (0..child_count).rev() {
+                let Some(child) = self.rendered_frame.records.paint_child(record_id, child_ix)
+                else {
+                    break 'dispatch;
+                };
+                let start = (child.offset as usize).min(end);
+                for listener in listeners[start..end].iter_mut().rev() {
+                    listener(event, DispatchPhase::Bubble, self, cx);
+                    if !cx.is_propagating() {
+                        break 'dispatch;
+                    }
+                }
+                end = start;
+                self.dispatch_mouse_listeners_bubble(child.record, event, cx);
                 if !cx.is_propagating() {
-                    self.rendered_frame
-                        .records
-                        .restore_mouse_listeners(record_id, listeners);
-                    return;
+                    break 'dispatch;
                 }
             }
-            end = start;
-            self.dispatch_mouse_listeners_bubble(child_id, event, cx);
-            if !cx.is_propagating() {
-                self.rendered_frame
-                    .records
-                    .restore_mouse_listeners(record_id, listeners);
-                return;
-            }
-        }
-        for listener in listeners[..end].iter_mut().rev() {
-            listener(event, DispatchPhase::Bubble, self, cx);
-            if !cx.is_propagating() {
-                break;
+            for listener in listeners[..end].iter_mut().rev() {
+                listener(event, DispatchPhase::Bubble, self, cx);
+                if !cx.is_propagating() {
+                    break;
+                }
             }
         }
         self.rendered_frame
@@ -7341,14 +7361,14 @@ impl Window {
         }
     }
 
-    fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> DispatchNodeId {
+    fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> Option<DispatchNodeId> {
         focus_id
             .and_then(|focus_id| {
                 self.rendered_frame
                     .dispatch_tree
                     .focusable_node_id(focus_id)
             })
-            .unwrap_or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
+            .or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
     }
 
     /// Register the given handler to be invoked whenever the global of the given type
@@ -7577,7 +7597,7 @@ impl Window {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
         let context_stack: Vec<_> = dispatch_tree
-            .dispatch_path(node_id)
+            .dispatch_path(Some(node_id))
             .into_iter()
             .filter_map(|node_id| dispatch_tree.node(node_id).context.clone())
             .collect();
@@ -8059,16 +8079,15 @@ impl Window {
                     .find_map(|&(ty, id)| (ty == state_type).then_some(id))
             })
         {
-            let current_gen = self.rendered_frame.records.generation();
             let current_record = self.rendered_frame.records.current_id();
             let slot = &mut self.rendered_frame.element_states[id];
-            let prev_gen = slot.last_used_frame;
-            let prev_owner = slot.owner;
-            slot.last_used_frame = current_gen;
-            slot.owner = current_record;
             let state = slot.value.checkout();
-            if prev_gen != current_gen || prev_owner != current_record {
-                self.rendered_frame.records.push_element_state(id, prev_gen);
+            if slot.owner != current_record {
+                let prev_owner = slot.owner;
+                slot.owner = current_record;
+                self.rendered_frame
+                    .records
+                    .push_element_state(id, prev_owner);
             }
             return (ElementStateHandle::Existing(id), state);
         }
@@ -8087,7 +8106,6 @@ impl Window {
                 }
             }
             ElementStateHandle::New((global_id, state_type)) => {
-                let current_gen = self.rendered_frame.records.generation();
                 let current_record = self.rendered_frame.records.current_id();
                 if let Some(id) = self
                     .rendered_frame
@@ -8101,14 +8119,18 @@ impl Window {
                 {
                     let slot = &mut self.rendered_frame.element_states[id];
                     slot.value.set(state);
-                    slot.last_used_frame = current_gen;
-                    slot.owner = current_record;
+                    if slot.owner != current_record {
+                        let prev_owner = slot.owner;
+                        slot.owner = current_record;
+                        self.rendered_frame
+                            .records
+                            .push_element_state(id, prev_owner);
+                    }
                     return;
                 }
                 let id = self.rendered_frame.element_states.insert(ElementStateSlot {
                     key: (global_id.clone(), state_type),
                     value: CheckoutSlot::Present(state),
-                    last_used_frame: current_gen,
                     owner: current_record,
                 });
                 self.rendered_frame
@@ -8116,7 +8138,9 @@ impl Window {
                     .entry(global_id)
                     .or_default()
                     .push((state_type, id));
-                self.rendered_frame.records.push_element_state(id, 0);
+                self.rendered_frame
+                    .records
+                    .push_element_state(id, FrameRecordId::default());
             }
         }
     }
@@ -8137,21 +8161,21 @@ impl Window {
 
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
-        self.rolled_back_element_states.clear();
+        self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
         self.invalidator.set_phase(DrawPhase::Prepaint);
         let mut element = crate::Drawable::new(f(self, cx));
         element.layout_as_root(space, self, cx);
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
-        self.prepaint_deferred_draws(cx);
+        self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
-        self.paint_deferred_draws(cx);
+        self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);
         self.rendered_frame
             .records
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);
@@ -12281,138 +12305,117 @@ mod tests {
         );
     }
 
+    struct FnView(Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>);
+
+    impl crate::Render for FnView {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            (self.0)(window, cx)
+        }
+    }
+
+    fn fn_view(
+        cx: &mut crate::App,
+        f: impl FnMut(&mut Window, &mut Context<FnView>) -> crate::AnyElement + 'static,
+    ) -> crate::Entity<FnView> {
+        cx.new(|_| FnView(Box::new(f)))
+    }
+
+    fn cached_box<V: crate::Render>(view: &crate::Entity<V>, px_size: f32) -> crate::AnyElement {
+        view.clone()
+            .cached(crate::StyleRefinement::default().size(px(px_size)))
+            .into_any_element()
+    }
+
+    /// Mimics `List` rolling back a first prepaint pass via `Window::transact`
+    /// and retrying with an optional second element.
+    struct TransactRollbackElement {
+        attempt: Option<crate::AnyElement>,
+        retry: Option<crate::AnyElement>,
+    }
+
+    impl crate::Element for TransactRollbackElement {
+        type RequestLayoutState = ();
+        type PrepaintState = Option<crate::AnyElement>;
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+        fn request_layout(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> (crate::LayoutId, ()) {
+            (window.request_layout(crate::Style::default(), [], cx), ())
+        }
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> Option<crate::AnyElement> {
+            if let Some(mut attempt) = self.attempt.take() {
+                let _: Result<(), ()> = window.transact(|window| {
+                    attempt.layout_as_root(crate::AvailableSpace::min_size(), window, cx);
+                    attempt.prepaint_at(bounds.origin, window, cx);
+                    Err(())
+                });
+            }
+            self.retry.take().map(|mut retry| {
+                retry.layout_as_root(crate::AvailableSpace::min_size(), window, cx);
+                retry.prepaint_at(bounds.origin, window, cx);
+                retry
+            })
+        }
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            child: &mut Option<crate::AnyElement>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) {
+            if let Some(child) = child.as_mut() {
+                child.paint(window, cx);
+            }
+        }
+    }
+
     #[gpui::test]
     fn cached_view_survives_transact_rollback(cx: &mut TestAppContext) {
-        use crate::{
-            AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, Entity,
-            GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render, Style,
-            StyleRefinement, Window,
-        };
-        use std::cell::Cell;
-
-        struct CachedLeaf {
-            renders: Rc<Cell<usize>>,
-        }
-
-        impl Render for CachedLeaf {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                self.renders.set(self.renders.get() + 1);
-                div().size(px(40.)).bg(crate::red())
-            }
-        }
-
-        /// Mimics `List` rolling back a first prepaint pass via `Window::transact`
-        /// and retrying with either the same cached child or without it.
-        struct RollbackElement {
-            first_attempt: Option<AnyElement>,
-            second_attempt: Option<AnyElement>,
-            rollback: bool,
-        }
-
-        impl Element for RollbackElement {
-            type RequestLayoutState = ();
-            type PrepaintState = Option<AnyElement>;
-
-            fn id(&self) -> Option<ElementId> {
-                None
-            }
-
-            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-                None
-            }
-
-            fn request_layout(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                window: &mut Window,
-                cx: &mut App,
-            ) -> (LayoutId, ()) {
-                (window.request_layout(Style::default(), [], cx), ())
-            }
-
-            fn prepaint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                bounds: Bounds<Pixels>,
-                _: &mut (),
-                window: &mut Window,
-                cx: &mut App,
-            ) -> Option<AnyElement> {
-                if self.rollback {
-                    let mut first = self.first_attempt.take().unwrap();
-                    let _: Result<(), ()> = window.transact(|window| {
-                        first.layout_as_root(AvailableSpace::min_size(), window, cx);
-                        first.prepaint_at(bounds.origin, window, cx);
-                        Err(())
-                    });
-                }
-                if let Some(mut second) = self.second_attempt.take() {
-                    second.layout_as_root(AvailableSpace::min_size(), window, cx);
-                    second.prepaint_at(bounds.origin, window, cx);
-                    Some(second)
-                } else {
-                    None
-                }
-            }
-
-            fn paint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                _: &mut (),
-                child: &mut Option<AnyElement>,
-                window: &mut Window,
-                cx: &mut App,
-            ) {
-                if let Some(child) = child.as_mut() {
-                    child.paint(window, cx);
-                }
-            }
-        }
-
-        struct RollbackRoot {
-            leaf: Entity<CachedLeaf>,
-            rollback: bool,
-            keep_on_retry: bool,
-        }
-
-        impl Render for RollbackRoot {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                let make_leaf = || {
-                    self.leaf
-                        .clone()
-                        .cached(StyleRefinement::default().size(px(40.)))
-                        .into_any_element()
-                };
-                RollbackElement {
-                    first_attempt: self.rollback.then(&make_leaf),
-                    second_attempt: self.keep_on_retry.then(&make_leaf),
-                    rollback: self.rollback,
-                }
-            }
-        }
-
         let renders = Rc::new(Cell::new(0));
+        let rollback = Rc::new(Cell::new(false));
+        let keep = Rc::new(Cell::new(true));
         let (root, cx) = cx.add_window_view({
-            let renders = renders.clone();
+            let (renders, rollback, keep) = (renders.clone(), rollback.clone(), keep.clone());
             move |_, cx| {
-                let leaf = cx.new(|_| CachedLeaf { renders });
-                RollbackRoot {
-                    leaf,
-                    rollback: false,
-                    keep_on_retry: true,
-                }
+                let leaf = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div()
+                        .size(px(40.))
+                        .bg(crate::red())
+                        .child("leaf")
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    TransactRollbackElement {
+                        attempt: rollback.get().then(|| cached_box(&leaf, 40.)),
+                        retry: keep.get().then(|| cached_box(&leaf, 40.)),
+                    }
+                    .into_any_element()
+                }))
             }
         });
         cx.run_until_parked();
@@ -12422,31 +12425,30 @@ mod tests {
             let _ = window.rendered_frame.oracle_snapshot();
         });
 
-        // Roll back a prepaint pass that reused `leaf`, then re-attach `leaf` on retry.
-        // The reused record must survive rollback so `leaf` still reuses without re-rendering.
-        root.update(cx, |root, cx| {
-            root.rollback = true;
-            root.keep_on_retry = true;
-            cx.notify();
-        });
+        // Roll back a pass that reused `leaf`, then re-attach it on retry (must reuse without re-rendering).
+        rollback.set(true);
+        root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        assert_eq!(
-            renders.get(),
-            1,
-            "reused cached view must survive transact rollback without re-rendering"
-        );
+        assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
             let _ = window.rendered_frame.oracle_snapshot();
         });
 
-        // Now roll back a pass that reused `leaf` and omit `leaf` on retry.
-        // `leaf`'s record and dispatch nodes must be swept cleanly at end-of-frame.
-        root.update(cx, |root, cx| {
-            root.rollback = true;
-            root.keep_on_retry = false;
-            cx.notify();
+        // Another reuse frame must not panic with stale LineLayoutIndex ranges.
+        rollback.set(false);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            let _ = window.rendered_frame.oracle_snapshot();
         });
+
+        // Roll back a pass that reused `leaf` and omit it on retry: record and dispatch nodes sweep cleanly.
+        rollback.set(true);
+        keep.set(false);
+        root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 0);
@@ -12456,104 +12458,388 @@ mod tests {
 
     #[gpui::test]
     fn cached_view_retains_taffy_layout_nodes_across_reuse(cx: &mut TestAppContext) {
-        use crate::{Context, Entity, IntoElement, Render, StyleRefinement, Window};
-        use std::cell::Cell;
-
-        struct CachedPanel {
-            renders: Rc<Cell<usize>>,
-        }
-
-        impl Render for CachedPanel {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                self.renders.set(self.renders.get() + 1);
-                div()
-                    .size_full()
-                    .flex()
-                    .children((0..6).map(|_| div().size(px(10.))))
-            }
-        }
-
-        struct Root {
-            panel: Entity<CachedPanel>,
-            show_panel: bool,
-            tick: usize,
-        }
-
-        impl Render for Root {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                let mut root = div().size_full().bg(if self.tick.is_multiple_of(2) {
-                    crate::white()
-                } else {
-                    crate::black()
-                });
-                if self.show_panel {
-                    root = root.child(
-                        self.panel
-                            .clone()
-                            .cached(StyleRefinement::default().size(px(100.))),
-                    );
-                }
-                root
-            }
-        }
-
         let renders = Rc::new(Cell::new(0));
+        let show_panel = Rc::new(Cell::new(true));
+        let tick = Rc::new(Cell::new(0usize));
         let (root, cx) = cx.add_window_view({
-            let renders = renders.clone();
+            let (renders, show_panel, tick) = (renders.clone(), show_panel.clone(), tick.clone());
             move |_, cx| {
-                let panel = cx.new(|_| CachedPanel { renders });
-                Root {
-                    panel,
-                    show_panel: true,
-                    tick: 0,
-                }
+                let panel = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div()
+                        .size_full()
+                        .flex()
+                        .children((0..6).map(|_| div().size(px(10.))))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    let mut root = div().size_full().bg(if tick.get().is_multiple_of(2) {
+                        crate::white()
+                    } else {
+                        crate::black()
+                    });
+                    if show_panel.get() {
+                        root = root.child(cached_box(&panel, 100.));
+                    }
+                    root.into_any_element()
+                }))
             }
         });
         cx.run_until_parked();
         let initial_nodes = cx.update(|window, _| window.layout_node_count());
         assert!(initial_nodes >= 8);
 
-        // Re-render only the parent across multiple frames; the reused cached panel's
-        // inner Taffy layout nodes must stay resident instead of being evicted.
-        for tick in 1..=3 {
-            root.update(cx, |root, cx| {
-                root.tick = tick;
-                cx.notify();
-            });
+        for next_tick in 1..=3 {
+            tick.set(next_tick);
+            root.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
             assert_eq!(renders.get(), 1);
             assert_eq!(
                 cx.update(|window, _| window.layout_node_count()),
-                initial_nodes,
-                "reused cached view should retain its Taffy layout nodes on tick {tick}"
+                initial_nodes
             );
         }
 
-        // Removing the cached panel must evict its inner Taffy layout nodes (over two
-        // frames: first frame detaches to free_nodes, second frame removes them).
-        root.update(cx, |root, cx| {
-            root.show_panel = false;
-            root.tick += 1;
-            cx.notify();
+        // Unmounting evicts inner Taffy nodes over two frames (free_nodes -> removal).
+        show_panel.set(false);
+        for _ in 0..2 {
+            tick.set(tick.get() + 1);
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert!(cx.update(|window, _| window.layout_node_count()) < initial_nodes);
+    }
+
+    #[gpui::test]
+    fn dispatch_queries_during_render_and_prepaint_see_committed_frame(cx: &mut TestAppContext) {
+        let (root, win_cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|window, _| {
+                let _ = window.context_stack();
+                div()
+                    .size(px(20.))
+                    .key_context("RootCtx")
+                    .into_any_element()
+            }))
+        });
+        win_cx.run_until_parked();
+        root.update(win_cx, |_, cx| cx.notify());
+        win_cx.run_until_parked();
+
+        // Focused window: prepaint-time queries still see the committed frame's focus chain and context.
+        let saw_contains_focused = Rc::new(Cell::new(false));
+        let saw_context = Rc::new(Cell::new(false));
+        let (focused_root, focused_cx) = cx.add_window_view({
+            let (saw_contains, saw_context) = (saw_contains_focused.clone(), saw_context.clone());
+            move |window, cx| {
+                let parent_focus = cx.focus_handle();
+                let child_focus = cx.focus_handle();
+                window.focus(&child_focus, cx);
+                FnView(Box::new(move |_, _| {
+                    let (pf, sc, sctx) = (
+                        parent_focus.clone(),
+                        saw_contains.clone(),
+                        saw_context.clone(),
+                    );
+                    div()
+                        .track_focus(&parent_focus)
+                        .key_context(crate::KeyContext::parse("ParentCtx").unwrap())
+                        .child(crate::canvas(
+                            move |_, window, cx| {
+                                sc.set(pf.contains_focused(window, cx));
+                                sctx.set(!window.context_stack().is_empty());
+                            },
+                            |_, (), _, _| {},
+                        ))
+                        .child(
+                            div()
+                                .track_focus(&child_focus)
+                                .key_context(crate::KeyContext::parse("ChildCtx").unwrap())
+                                .size(px(10.)),
+                        )
+                        .into_any_element()
+                }))
+            }
+        });
+        focused_cx.run_until_parked();
+        focused_root.update(focused_cx, |_, cx| cx.notify());
+        focused_cx.run_until_parked();
+        assert!(saw_contains_focused.get());
+        assert!(saw_context.get());
+    }
+
+    #[gpui::test]
+    fn hidden_cached_view_clears_actions_and_reuploads_evicted_image(cx: &mut TestAppContext) {
+        crate::actions!(hidden_cached_test, [Ping]);
+        let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 8, 8));
+        let pings = Rc::new(Cell::new(0));
+        let hidden = Rc::new(Cell::new(false));
+        let (root, cx) = cx.add_window_view({
+            let (image, pings, hidden) = (image.clone(), pings.clone(), hidden.clone());
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                let child = fn_view(cx, move |_, _| {
+                    let pings = pings.clone();
+                    div()
+                        .size(px(20.))
+                        .track_focus(&focus)
+                        .on_action(move |_: &Ping, _, _| pings.set(pings.get() + 1))
+                        .child(crate::img(image.clone()).size(px(8.)))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    let mut container = div().size(px(40.));
+                    if hidden.get() {
+                        container = container.invisible();
+                    }
+                    container.child(cached_box(&child, 20.)).into_any_element()
+                }))
+            }
         });
         cx.run_until_parked();
-        root.update(cx, |root, cx| {
-            root.tick += 1;
-            cx.notify();
+        cx.dispatch_action(Ping);
+        assert_eq!(pings.get(), 1);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        // Hiding the ancestor must clear cached action listeners and re-upload dropped images on show.
+        hidden.set(true);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.dispatch_action(Ping);
+        assert_eq!(pings.get(), 1);
+
+        cx.update(|window, _| window.drop_image(image.clone()).unwrap());
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        hidden.set(false);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+    }
+
+    #[gpui::test]
+    fn rollback_preserves_surviving_cached_state_and_focus(cx: &mut TestAppContext) {
+        let inits = Rc::new(Cell::new(0));
+        let speculate = Rc::new(Cell::new(false));
+        let focus_holder: Rc<RefCell<Option<FocusHandle>>> = Rc::default();
+        let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (root, cx) = cx.add_window_view({
+            let (inits, speculate) = (inits.clone(), speculate.clone());
+            let (focus_holder, leaf_holder) = (focus_holder.clone(), leaf_holder.clone());
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                *focus_holder.borrow_mut() = Some(focus.clone());
+                let leaf = fn_view(cx, move |window, cx| {
+                    let inits = inits.clone();
+                    let _ = window.use_keyed_state("leaf-state", cx, |_, _| {
+                        inits.set(inits.get() + 1);
+                    });
+                    div()
+                        .size_full()
+                        .track_focus(&focus)
+                        .bg(crate::red())
+                        .into_any_element()
+                });
+                *leaf_holder.borrow_mut() = Some(leaf.clone());
+                FnView(Box::new(move |_, _| {
+                    TransactRollbackElement {
+                        attempt: speculate.get().then(|| leaf.clone().into_any_element()),
+                        retry: Some(cached_box(&leaf, 40.)),
+                    }
+                    .into_any_element()
+                }))
+            }
         });
         cx.run_until_parked();
-        let after_unmount = cx.update(|window, _| window.layout_node_count());
-        assert!(
-            after_unmount < initial_nodes,
-            "unmounting cached view must evict its Taffy nodes ({after_unmount} vs {initial_nodes})"
+        assert_eq!(inits.get(), 1);
+
+        speculate.set(true);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let focus = focus_holder.borrow().clone().unwrap();
+        assert!(cx.update(|window, cx| focus.contains_focused(window, cx)));
+
+        let leaf = leaf_holder.borrow().clone().unwrap();
+        leaf.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(inits.get(), 1);
+    }
+
+    #[gpui::test]
+    fn removing_duplicate_view_mount_preserves_cached_invalidation(cx: &mut TestAppContext) {
+        let color = Rc::new(Cell::new(crate::blue()));
+        let show_second = Rc::new(Cell::new(true));
+        let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (root, cx) = cx.add_window_view({
+            let (color, show_second, leaf_holder) =
+                (color.clone(), show_second.clone(), leaf_holder.clone());
+            move |_, cx| {
+                let leaf = fn_view(cx, move |_, _| {
+                    div().size(px(20.)).bg(color.get()).into_any_element()
+                });
+                *leaf_holder.borrow_mut() = Some(leaf.clone());
+                let panel = fn_view(cx, {
+                    let leaf = leaf.clone();
+                    move |_, _| div().size(px(30.)).child(leaf.clone()).into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    let mut root = div().child(cached_box(&panel, 30.));
+                    if show_second.get() {
+                        root = root.child(leaf.clone());
+                    }
+                    root.into_any_element()
+                }))
+            }
+        });
+        cx.run_until_parked();
+
+        show_second.set(false);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        color.set(crate::red());
+        leaf_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::red().into()
+        );
+    }
+
+    #[gpui::test]
+    fn nested_cached_child_updates_when_ancestor_group_changes(cx: &mut TestAppContext) {
+        let child_renders = Rc::new(Cell::new(0));
+        let unrelated_renders = Rc::new(Cell::new(0));
+        let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (_, cx) = cx.add_window_view({
+            let (child_renders, unrelated_renders, parent_holder) = (
+                child_renders.clone(),
+                unrelated_renders.clone(),
+                parent_holder.clone(),
+            );
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    child_renders.set(child_renders.get() + 1);
+                    div()
+                        .size(px(20.))
+                        .bg(crate::red())
+                        .group_hover("g", |style| style.bg(crate::blue()))
+                        .into_any_element()
+                });
+                let unrelated = fn_view(cx, move |_, _| {
+                    unrelated_renders.set(unrelated_renders.get() + 1);
+                    div().size(px(10.)).into_any_element()
+                });
+                let parent = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(40.))
+                        .group("g")
+                        .child(cached_box(&child, 20.))
+                        .child(cached_box(&unrelated, 10.))
+                        .into_any_element()
+                });
+                *parent_holder.borrow_mut() = Some(parent.clone());
+                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+            }
+        });
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
+        cx.run_until_parked();
+        let child_renders_before = child_renders.get();
+
+        parent_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(unrelated_renders.get(), 1);
+        assert_eq!(child_renders.get(), child_renders_before);
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::blue().into()
+        );
+    }
+
+    #[gpui::test]
+    fn cached_view_preserves_a11y_nodes_when_active(cx: &mut TestAppContext) {
+        let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (_, cx) = cx.add_window_view({
+            let parent_holder = parent_holder.clone();
+            move |_, cx| {
+                let child = fn_view(cx, |_, _| {
+                    div()
+                        .id("cached-btn")
+                        .size(px(20.))
+                        .role(accesskit::Role::Button)
+                        .aria_label("Save")
+                        .into_any_element()
+                });
+                let parent = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(40.))
+                        .child(cached_box(&child, 20.))
+                        .into_any_element()
+                });
+                *parent_holder.borrow_mut() = Some(parent.clone());
+                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let initial_count =
+            cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len());
+        assert!(initial_count >= 2);
+
+        parent_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len()),
+            initial_count
+        );
+    }
+
+    #[gpui::test]
+    fn deferred_draw_inside_tooltip_does_not_panic(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size(px(40.))
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .size(px(20.))
+                                .child(crate::deferred(div().size(px(10.)).bg(crate::red())))
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads.len()),
+            1
         );
     }
 }

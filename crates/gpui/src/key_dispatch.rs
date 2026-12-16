@@ -71,14 +71,26 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
-    /// Root dispatch node pushed first in the current frame.
+    /// Root dispatch node of the last committed frame.
     root_node: Option<DispatchNodeId>,
     /// Nodes freed by dropped frame records, reused before growing `nodes`.
     free_nodes: Vec<usize>,
-    focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
+    view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
+    /// Focus, view, and reparent updates recorded during the in-progress frame and
+    /// published at end-of-frame sweep so prepaint queries see the committed tree.
+    pending_updates: Vec<PendingDispatchUpdate>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
+}
+
+enum PendingDispatchUpdate {
+    Focus(FocusId, DispatchNodeId),
+    View(EntityId, DispatchNodeId),
+    Reparent {
+        node: DispatchNodeId,
+        parent: Option<DispatchNodeId>,
+    },
 }
 
 #[derive(Default)]
@@ -145,13 +157,19 @@ impl DispatchTree {
             assert!(!is_free[ix], "duplicate free dispatch node {ix}");
             is_free[ix] = true;
         }
-        for (&id, &node) in &self.focusable_node_ids {
-            assert!(!is_free[node.0], "focus points to freed node {}", node.0);
-            assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+        for (&id, nodes) in &self.focusable_node_ids {
+            assert!(!nodes.is_empty(), "empty focus lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "focus points to freed node {}", node.0);
+                assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+            }
         }
-        for (&id, &node) in &self.view_node_ids {
-            assert!(!is_free[node.0], "view points to freed node {}", node.0);
-            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        for (&id, nodes) in &self.view_node_ids {
+            assert!(!nodes.is_empty(), "empty view lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "view points to freed node {}", node.0);
+                assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+            }
         }
 
         let live_count = is_free.iter().filter(|&&free| !free).count();
@@ -224,14 +242,18 @@ impl DispatchTree {
             let node = &self.nodes[node_id.0];
             if let Some(id) = node.focus_id {
                 assert!(
-                    self.focusable_node_ids.contains_key(&id),
+                    self.focusable_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
                     "missing focus at {}",
                     node_id.0
                 );
             }
             if let Some(id) = node.view_id {
                 assert!(
-                    self.view_node_ids.contains_key(&id),
+                    self.view_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
                     "missing view at {}",
                     node_id.0
                 );
@@ -268,17 +290,27 @@ impl DispatchTree {
             free_nodes: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
+            pending_updates: Vec::new(),
             keymap,
             action_registry,
         }
     }
 
-    /// Clears the active traversal stacks before starting a new frame into an existing tree.
+    /// Clears the active traversal stacks before starting a new frame while keeping
+    /// the previously committed `root_node` and lookup maps intact for prepaint queries.
     pub(crate) fn deactivate(&mut self) {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
-        self.root_node = None;
+        self.pending_updates.clear();
+    }
+
+    pub(crate) fn pending_updates_len(&self) -> usize {
+        self.pending_updates.len()
+    }
+
+    pub(crate) fn truncate_pending_updates(&mut self, len: usize) {
+        self.pending_updates.truncate(len);
     }
 
     fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
@@ -297,9 +329,6 @@ impl DispatchTree {
     pub(crate) fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
         let node_id = self.allocate_node(parent);
-        if self.root_node.is_none() {
-            self.root_node = Some(node_id);
-        }
         self.node_stack.push(node_id);
         node_id
     }
@@ -353,14 +382,16 @@ impl DispatchTree {
     pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
         let node_id = *self.node_stack.last().unwrap();
         self.nodes[node_id.0].focus_id = Some(focus_id);
-        self.focusable_node_ids.insert(focus_id, node_id);
+        self.pending_updates
+            .push(PendingDispatchUpdate::Focus(focus_id, node_id));
     }
 
     pub(crate) fn set_view_id(&mut self, view_id: EntityId) {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
-            self.view_node_ids.insert(view_id, node_id);
+            self.pending_updates
+                .push(PendingDispatchUpdate::View(view_id, node_id));
             self.view_stack.push(view_id);
         }
     }
@@ -376,38 +407,83 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
-    /// Reparents `id` (and its entire subtree) under `parent`.
+    /// Queues reparenting `id` (and its entire subtree) under `parent` for end-of-frame publication.
     pub(crate) fn set_parent(&mut self, id: DispatchNodeId, parent: Option<DispatchNodeId>) {
-        if let Some(node) = self.nodes.get_mut(id.0) {
-            node.parent = parent;
+        self.pending_updates
+            .push(PendingDispatchUpdate::Reparent { node: id, parent });
+    }
+
+    /// Applies queued focus/view/reparent updates and commits `root_node` after freeing
+    /// obsolete nodes from the previous frame.
+    pub(crate) fn publish(&mut self, root_node: Option<DispatchNodeId>) {
+        self.root_node = root_node;
+        for update in self.pending_updates.drain(..) {
+            match update {
+                PendingDispatchUpdate::Focus(focus_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.focus_id) == Some(focus_id) {
+                        let entries = self.focusable_node_ids.entry(focus_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
+                    }
+                }
+                PendingDispatchUpdate::View(view_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.view_id) == Some(view_id) {
+                        let entries = self.view_node_ids.entry(view_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
+                    }
+                }
+                PendingDispatchUpdate::Reparent { node, parent } => {
+                    if let Some(entry) = self.nodes.get_mut(node.0) {
+                        entry.parent = parent;
+                    }
+                }
+            }
         }
     }
 
-    /// Releases `ids` back to the free-list and clears their focus/view lookups unless
-    /// a newer node has already claimed the same ID.
+    /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
+    /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
+    pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
+        for id in ids {
+            if let Some(node) = self.nodes.get_mut(id.0) {
+                node.clear_paint_state();
+            }
+        }
+    }
+
+    /// Releases `ids` back to the free-list and removes their exact focus/view entries.
     pub(crate) fn free_nodes(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
         for id in ids {
             let Some(node) = self.nodes.get_mut(id.0) else {
                 continue;
             };
-            if let Some(focus_id) = node.focus_id
-                && self.focusable_node_ids.get(&focus_id) == Some(&id)
-            {
-                self.focusable_node_ids.remove(&focus_id);
+            if let Some(focus_id) = node.focus_id {
+                Self::remove_lookup_entry(&mut self.focusable_node_ids, &focus_id, id);
             }
-            if let Some(view_id) = node.view_id
-                && self.view_node_ids.get(&view_id) == Some(&id)
-            {
-                self.view_node_ids.remove(&view_id);
+            if let Some(view_id) = node.view_id {
+                Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
             }
-            node.key_listeners.clear();
-            node.action_listeners.clear();
-            node.modifiers_changed_listeners.clear();
-            node.context = None;
+            node.clear_paint_state();
             node.focus_id = None;
             node.view_id = None;
             node.parent = None;
             self.free_nodes.push(id.0);
+        }
+    }
+
+    fn remove_lookup_entry<K: Eq + std::hash::Hash>(
+        map: &mut FxHashMap<K, SmallVec<[DispatchNodeId; 1]>>,
+        key: &K,
+        node_id: DispatchNodeId,
+    ) {
+        if let Some(entries) = map.get_mut(key) {
+            entries.retain(|&mut id| id != node_id);
+            if entries.is_empty() {
+                map.remove(key);
+            }
         }
     }
 
@@ -439,10 +515,16 @@ impl DispatchTree {
             return true;
         }
 
-        if let Some(parent_node_id) = self.focusable_node_ids.get(&parent) {
-            let mut current_node_id = self.focusable_node_ids.get(&child).copied();
+        let (Some(parent_nodes), Some(child_nodes)) = (
+            self.focusable_node_ids.get(&parent),
+            self.focusable_node_ids.get(&child),
+        ) else {
+            return false;
+        };
+        for &child_node_id in child_nodes {
+            let mut current_node_id = Some(child_node_id);
             while let Some(node_id) = current_node_id {
-                if node_id == *parent_node_id {
+                if parent_nodes.contains(&node_id) {
                     return true;
                 }
                 current_node_id = self.nodes[node_id.0].parent;
@@ -451,7 +533,7 @@ impl DispatchTree {
         false
     }
 
-    pub(crate) fn available_actions(&self, target: DispatchNodeId) -> Vec<Box<dyn Action>> {
+    pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -470,7 +552,11 @@ impl DispatchTree {
         actions
     }
 
-    pub(crate) fn is_action_available(&self, action: &dyn Action, target: DispatchNodeId) -> bool {
+    pub(crate) fn is_action_available(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+    ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
             if node
@@ -651,9 +737,12 @@ impl DispatchTree {
         (input, to_replay)
     }
 
-    pub(crate) fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
+    pub(crate) fn dispatch_path(
+        &self,
+        target: Option<DispatchNodeId>,
+    ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = Some(target);
+        let mut current_node_id = target;
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
@@ -664,7 +753,7 @@ impl DispatchTree {
 
     pub(crate) fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
         let mut focus_path: SmallVec<[FocusId; 8]> = SmallVec::new();
-        let mut current_node_id = self.focusable_node_ids.get(&focus_id).copied();
+        let mut current_node_id = self.focusable_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
             if let Some(focus_id) = node.focus_id {
@@ -676,14 +765,20 @@ impl DispatchTree {
         focus_path
     }
 
-    pub(crate) fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
-
-        std::iter::successors(
-            current_node_id.map(|node_id| self.node(node_id)),
-            |node_id| Some(self.node(node_id.parent?)),
-        )
-        .filter_map(|node| node.view_id)
+    pub(crate) fn view_path_reversed(
+        &self,
+        view_id: EntityId,
+    ) -> impl Iterator<Item = EntityId> + '_ {
+        self.view_node_ids
+            .get(&view_id)
+            .into_iter()
+            .flat_map(|nodes| nodes.iter().copied())
+            .flat_map(move |node_id| {
+                std::iter::successors(Some(self.node(node_id)), |node| {
+                    Some(self.node(node.parent?))
+                })
+                .filter_map(|node| node.view_id)
+            })
     }
 
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
@@ -696,27 +791,43 @@ impl DispatchTree {
     }
 
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids.get(&target).copied()
+        self.focusable_node_ids
+            .get(&target)
+            .and_then(|nodes| nodes.last().copied())
     }
 
     /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
     pub(crate) fn focus_is_within(&self, focus_id: FocusId, subtree_root: DispatchNodeId) -> bool {
-        let mut current = self.focusable_node_ids.get(&focus_id).copied();
-        while let Some(node_id) = current {
-            if node_id == subtree_root {
-                return true;
+        let Some(nodes) = self.focusable_node_ids.get(&focus_id) else {
+            return false;
+        };
+        for &start in nodes {
+            let mut current = Some(start);
+            while let Some(node_id) = current {
+                if node_id == subtree_root {
+                    return true;
+                }
+                current = self.nodes.get(node_id.0).and_then(|node| node.parent);
             }
-            current = self.nodes.get(node_id.0).and_then(|node| node.parent);
         }
         false
     }
 
-    pub(crate) fn root_node_id(&self) -> DispatchNodeId {
-        self.root_node.expect("dispatch tree has no root node")
+    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
+        self.root_node
     }
 
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
+    }
+}
+
+impl DispatchNode {
+    fn clear_paint_state(&mut self) {
+        self.key_listeners.clear();
+        self.action_listeners.clear();
+        self.modifiers_changed_listeners.clear();
+        self.context = None;
     }
 }
 
@@ -1234,7 +1345,7 @@ mod tests {
         tree.set_key_context(KeyContext::parse("ContextB").unwrap());
         tree.pop_node();
 
-        let dispatch_path = tree.dispatch_path(node_id);
+        let dispatch_path = tree.dispatch_path(Some(node_id));
         let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
 
         assert_eq!(result.pending.len(), 1);

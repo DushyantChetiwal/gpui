@@ -16,30 +16,14 @@ struct ViewRecording {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+#[derive(PartialEq)]
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     rem_size: Pixels,
-    opacity: f32,
-}
-
-impl ViewCacheKey {
-    /// Compare opacity by bits so that a NaN opacity still matches itself.
-    fn matches(&self, other: &Self) -> bool {
-        let Self {
-            bounds,
-            content_mask,
-            text_style,
-            rem_size,
-            opacity,
-        } = self;
-        *bounds == other.bounds
-            && *content_mask == other.content_mask
-            && *text_style == other.text_style
-            && *rem_size == other.rem_size
-            && opacity.to_bits() == other.opacity.to_bits()
-    }
+    /// Stored as bits so that a NaN opacity still matches itself.
+    opacity_bits: u32,
 }
 
 impl Window {
@@ -68,19 +52,18 @@ impl Window {
                         content_mask: window.content_mask(),
                         text_style: window.text_style(),
                         rem_size: window.rem_size(),
-                        opacity: window.element_opacity(),
+                        opacity_bits: window.element_opacity().to_bits(),
                     };
 
-                    if let Some(mut recording) = recording
+                    if let Some(recording) = recording
                         && window.rendered_frame.records.is_reusable(recording.record)
-                        && recording.cache_key.matches(&cache_key)
+                        && recording.cache_key == cache_key
+                        && window.outer_groups_match(recording.record)
                         && !window.dirty_views.contains(&entity_id)
                         && !window.refreshing
+                        && !window.is_a11y_active()
                     {
-                        window.reuse_prepaint_record(
-                            recording.record,
-                            &mut recording.prepaint_layouts,
-                        );
+                        window.reuse_prepaint_record(recording.record);
                         cx.replay_accessed_entities(&recording.accessed_entities);
                         return (None, recording);
                     }
@@ -140,7 +123,7 @@ impl Window {
                 global_id.unwrap(),
                 |recording, window| {
                     let mut recording = recording.unwrap();
-                    let opacity = window.element_opacity();
+                    let opacity_bits = window.element_opacity().to_bits();
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
                     // known until prepaint finishes. Keep the opacity that actually produced the
@@ -157,10 +140,15 @@ impl Window {
                             window.rendered_frame.records.generation(),
                             layout_start..window.text_system.layout_index(),
                         );
-                        recording.cache_key.opacity = opacity;
+                        recording.cache_key.opacity_bits = opacity_bits;
                     } else {
-                        window.reuse_paint_record(recording.record, &mut recording.paint_layouts);
-                        if recording.cache_key.opacity.to_bits() != opacity.to_bits() {
+                        window.reuse_paint_record(
+                            recording.record,
+                            &mut recording.prepaint_layouts,
+                            &mut recording.paint_layouts,
+                        );
+                        window.rebind_reused_outer_groups(recording.record, entity_id, cx);
+                        if recording.cache_key.opacity_bits != opacity_bits {
                             window.request_animation_frame();
                         }
                     }

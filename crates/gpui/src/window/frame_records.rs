@@ -16,7 +16,7 @@ use super::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, WindowControlArea,
+    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
@@ -26,7 +26,7 @@ use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 
 type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
-use std::{mem, ops::ControlFlow};
+use std::{cell::Cell, mem, ops::ControlFlow, rc::Rc};
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -37,24 +37,6 @@ new_key_type! {
 
     /// Generational identifier for an element state slot stored on [`super::Frame`].
     pub(crate) struct ElementStateId;
-}
-
-/// Bitflags stored compactly on each [`FrameRecord`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RecordFlags(u8);
-
-impl RecordFlags {
-    const PAINTED: u8 = 1 << 0;
-
-    #[inline]
-    pub(crate) fn is_painted(self) -> bool {
-        self.0 & Self::PAINTED != 0
-    }
-
-    #[inline]
-    pub(crate) fn set_painted(&mut self) {
-        self.0 |= Self::PAINTED;
-    }
 }
 
 /// A value stored in a frame slot that can be temporarily moved out while a callback
@@ -91,28 +73,21 @@ impl<T> CheckoutSlot<T> {
     }
 }
 
-/// A child record nested during prepaint, storing only its insertion offset into
-/// the parent's dense `hitboxes` lane.
+/// A child record nested during prepaint or paint, storing its insertion offset into
+/// the parent's dense `hitboxes` or `mouse_listeners` lane.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PrepaintChild {
+pub(crate) struct Child {
     pub(crate) record: FrameRecordId,
-    pub(crate) hitbox_offset: u32,
+    pub(crate) offset: u32,
 }
 
-/// A child record nested during paint, storing only its insertion offset into
-/// the parent's dense `mouse_listeners` lane.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PaintChild {
-    pub(crate) record: FrameRecordId,
-    pub(crate) mouse_listener_offset: u32,
-}
-
-/// Resources owned by freed records that [`super::Window`] must release.
+/// Resources owned by freed or hidden records that [`super::Window`] must release.
 #[derive(Default)]
 pub(crate) struct FreedRecords {
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
+    pub(crate) cleared_paint_dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
-    pub(crate) rolled_back_element_states: Vec<(ElementStateId, u64)>,
+    pub(crate) rolled_back_element_states: Vec<(ElementStateId, FrameRecordId)>,
     pub(crate) deferred_draws: Vec<DeferredDrawId>,
     pub(crate) layout_scopes: Vec<PathHash>,
 }
@@ -120,11 +95,22 @@ pub(crate) struct FreedRecords {
 impl FreedRecords {
     pub(crate) fn clear(&mut self) {
         self.dispatch_nodes.clear();
+        self.cleared_paint_dispatch_nodes.clear();
         self.element_states.clear();
         self.rolled_back_element_states.clear();
         self.deferred_draws.clear();
         self.layout_scopes.clear();
     }
+}
+
+/// Link to an ancestor `.group(...)` hitbox read by a cached record, rebound on reuse
+/// so reused mouse listeners observe the ancestor's live [`HitboxId`].
+pub(crate) struct OuterGroupBinding {
+    name: SharedString,
+    hitbox: Rc<Cell<HitboxId>>,
+    push_depth: u32,
+    was_containing_mouse: bool,
+    was_hovered: bool,
 }
 
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
@@ -137,10 +123,12 @@ pub(crate) struct FrameRecord {
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
-    pub(crate) prepaint_children: Vec<PrepaintChild>,
-    pub(crate) paint_children: Vec<PaintChild>,
+    pub(crate) prepaint_children: Vec<Child>,
+    pub(crate) paint_children: Vec<Child>,
     last_used_frame: u64,
-    pub(crate) flags: RecordFlags,
+    painted: bool,
+    /// True if this record or a descendant holds an [`OuterGroupBinding`].
+    has_outer_groups: bool,
 }
 
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
@@ -173,8 +161,9 @@ pub(crate) struct FrameRecords {
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
-    reused_in_tx: Vec<(FrameRecordId, u64)>,
-    touched_states_in_tx: Vec<(ElementStateId, u64)>,
+    reused_in_tx: Vec<(FrameRecordId, u64, bool)>,
+    touched_states_in_tx: Vec<(ElementStateId, FrameRecordId)>,
+    sweep_stack: Vec<(FrameRecordId, bool)>,
     taken_input_handler: Option<(FrameRecordId, usize)>,
 
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
@@ -186,8 +175,9 @@ pub(crate) struct FrameRecords {
     cursor_styles: SparseMap<SmallVec<[(u32, CursorStyleRequest); 1]>>,
     tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
-    window_control_hitboxes: SparseMap<SmallVec<[(WindowControlArea, HitboxId); 1]>>,
+    window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
+    outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
 }
@@ -209,6 +199,7 @@ impl Default for FrameRecords {
             allocated_in_tx: Vec::new(),
             reused_in_tx: Vec::new(),
             touched_states_in_tx: Vec::new(),
+            sweep_stack: Vec::new(),
             taken_input_handler: None,
             tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
             deferred_draws: SparseMap::with_hasher(FxBuildHasher),
@@ -218,6 +209,7 @@ impl Default for FrameRecords {
             painted_images: SparseMap::with_hasher(FxBuildHasher),
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
+            outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
         }
@@ -258,9 +250,127 @@ impl FrameRecords {
     }
 
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
-        self.records
-            .get(id)
-            .is_some_and(|record| record.flags.is_painted())
+        self.records.get(id).is_some_and(|record| record.painted)
+    }
+
+    pub(crate) fn bind_outer_group(
+        &mut self,
+        name: &SharedString,
+        hitbox_id: HitboxId,
+        push_depth: usize,
+        was_containing_mouse: bool,
+        was_hovered: bool,
+    ) -> Rc<Cell<HitboxId>> {
+        if let Some(record) = self.records.get_mut(self.current) {
+            record.has_outer_groups = true;
+        }
+        for &ancestor in &self.open[push_depth + 1..] {
+            if let Some(record) = self.records.get_mut(ancestor) {
+                record.has_outer_groups = true;
+            }
+        }
+        let bindings = Self::sparse_entry(&mut self.outer_groups, self.current);
+        if let Some(existing) = bindings
+            .iter()
+            .find(|b| b.name == *name && b.push_depth == push_depth as u32)
+        {
+            return existing.hitbox.clone();
+        }
+        let hitbox = Rc::new(Cell::new(hitbox_id));
+        bindings.push(OuterGroupBinding {
+            name: name.clone(),
+            hitbox: hitbox.clone(),
+            push_depth: push_depth as u32,
+            was_containing_mouse,
+            was_hovered,
+        });
+        hitbox
+    }
+
+    pub(crate) fn outer_groups_match(
+        &self,
+        id: FrameRecordId,
+        cur_depth: u32,
+        is_prev_hovered: &impl Fn(HitboxId) -> bool,
+        lookup: &impl Fn(&SharedString) -> Option<bool>,
+    ) -> bool {
+        let Some(record) = self.records.get(id) else {
+            return false;
+        };
+        if !record.has_outer_groups {
+            return true;
+        }
+        if let Some(bindings) = self.outer_groups.get(id) {
+            for binding in bindings {
+                if binding.push_depth <= cur_depth
+                    && (is_prev_hovered(binding.hitbox.get()) != binding.was_hovered
+                        || lookup(&binding.name) != Some(binding.was_containing_mouse))
+                {
+                    return false;
+                }
+            }
+        }
+        for child in &record.prepaint_children {
+            if !self.outer_groups_match(child.record, cur_depth, is_prev_hovered, lookup) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn rebind_outer_groups(
+        &self,
+        id: FrameRecordId,
+        cur_depth: u32,
+        rebind: &mut impl FnMut(&SharedString, &Cell<HitboxId>, bool, u32),
+    ) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        if !record.has_outer_groups {
+            return;
+        }
+        if let Some(bindings) = self.outer_groups.get(id) {
+            for binding in bindings {
+                if binding.push_depth <= cur_depth {
+                    rebind(
+                        &binding.name,
+                        &binding.hitbox,
+                        binding.was_hovered,
+                        binding.push_depth,
+                    );
+                }
+            }
+        }
+        for child in &record.paint_children {
+            self.rebind_outer_groups(child.record, cur_depth, rebind);
+        }
+    }
+
+    pub(crate) fn mark_ancestors_have_outer_groups(&mut self, push_depth: usize) {
+        if self.open.len() > push_depth {
+            if let Some(record) = self.records.get_mut(self.current) {
+                record.has_outer_groups = true;
+            }
+            for &ancestor in &self.open[push_depth + 1..] {
+                if let Some(record) = self.records.get_mut(ancestor) {
+                    record.has_outer_groups = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn first_dispatch_node(&self, id: FrameRecordId) -> Option<DispatchNodeId> {
+        let record = self.records.get(id)?;
+        if let Some(&node) = record.dispatch_nodes.first() {
+            return Some(node);
+        }
+        for child in &record.prepaint_children {
+            if let Some(node) = self.first_dispatch_node(child.record) {
+                return Some(node);
+            }
+        }
+        None
     }
 
     /// Starts a new frame while keeping the previous frame's records alive in the [`SlotMap`]
@@ -271,7 +381,8 @@ impl FrameRecords {
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
         let mut root_record = self.root_pool.take().unwrap_or_default();
         root_record.last_used_frame = self.frame_generation;
-        root_record.flags = RecordFlags::default();
+        root_record.painted = false;
+        root_record.has_outer_groups = false;
         let new_root = self.records.insert(root_record);
         self.root = new_root;
         self.current = new_root;
@@ -285,22 +396,75 @@ impl FrameRecords {
     }
 
     /// Sweeps `prev_root`, freeing every record that was not stamped with the current frame's
-    /// generation and stopping immediately at reused subtrees.
+    /// generation, clearing stale paint output on reused-but-unpainted (hidden) subtrees,
+    /// and stopping immediately at reused painted subtrees.
     pub(crate) fn finish_frame(&mut self, prev_root: FrameRecordId, freed: &mut FreedRecords) {
         if prev_root == self.root {
             return;
         }
-        let mut stack: SmallVec<[(FrameRecordId, bool); 16]> = SmallVec::new();
-        stack.push((prev_root, true));
-        while let Some((id, is_root)) = stack.pop() {
+        self.sweep_stack.clear();
+        self.sweep_stack.push((prev_root, false));
+        while let Some((id, hidden_paint_clear)) = self.sweep_stack.pop() {
             let Some(record) = self.records.get(id) else {
                 continue;
             };
-            if record.last_used_frame == self.frame_generation {
+            if hidden_paint_clear {
+                self.clear_record_paint_output(id, freed);
                 continue;
             }
-            self.remove_record_single(id, is_root, freed, Some(&mut stack));
+            if record.last_used_frame == self.frame_generation {
+                if !record.painted {
+                    self.clear_record_paint_output(id, freed);
+                }
+                continue;
+            }
+            self.remove_record_single(id, id == prev_root, freed, true);
         }
+    }
+
+    fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
+        if !self.input_handlers.is_empty() {
+            self.input_handlers.remove(id);
+        }
+        if !self.cursor_styles.is_empty() {
+            self.cursor_styles.remove(id);
+        }
+        if !self.tab_stops.is_empty() {
+            self.tab_stops.remove(id);
+        }
+        if !self.painted_images.is_empty() {
+            self.painted_images.remove(id);
+        }
+        if !self.window_control_hitboxes.is_empty() {
+            self.window_control_hitboxes.remove(id);
+        }
+        if !self.outer_groups.is_empty() {
+            self.outer_groups.remove(id);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if !self.debug_bounds.is_empty() {
+            self.debug_bounds.remove(id);
+        }
+    }
+
+    fn clear_record_paint_output(&mut self, id: FrameRecordId, freed: &mut FreedRecords) {
+        let Some(record) = self.records.get_mut(id) else {
+            return;
+        };
+        record.painted = false;
+        record.has_outer_groups = false;
+        record.mouse_listeners.clear();
+        record.paint_operations.clear();
+        freed
+            .cleared_paint_dispatch_nodes
+            .extend(record.dispatch_nodes.iter().copied());
+        self.sweep_stack.extend(
+            record
+                .paint_children
+                .drain(..)
+                .map(|child| (child.record, true)),
+        );
+        self.clear_paint_sparse_lanes(id);
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
@@ -315,7 +479,8 @@ impl FrameRecords {
         record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
-        record.flags = RecordFlags::default();
+        record.painted = false;
+        record.has_outer_groups = false;
         if is_root {
             self.root_pool = Some(record);
         } else {
@@ -328,7 +493,7 @@ impl FrameRecords {
         id: FrameRecordId,
         is_root: bool,
         freed: &mut FreedRecords,
-        pending_children: Option<&mut SmallVec<[(FrameRecordId, bool); 16]>>,
+        push_children: bool,
     ) {
         let Some(mut record) = self.records.remove(id) else {
             return;
@@ -346,31 +511,13 @@ impl FrameRecords {
         if !self.tooltip_requests.is_empty() {
             self.tooltip_requests.remove(id);
         }
-        if !self.input_handlers.is_empty() {
-            self.input_handlers.remove(id);
-        }
-        if !self.cursor_styles.is_empty() {
-            self.cursor_styles.remove(id);
-        }
-        if !self.tab_stops.is_empty() {
-            self.tab_stops.remove(id);
-        }
-        if !self.painted_images.is_empty() {
-            self.painted_images.remove(id);
-        }
-        if !self.window_control_hitboxes.is_empty() {
-            self.window_control_hitboxes.remove(id);
-        }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(id);
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if !self.debug_bounds.is_empty() {
-            self.debug_bounds.remove(id);
-        }
+        self.clear_paint_sparse_lanes(id);
 
-        if let Some(stack) = pending_children {
-            stack.extend(
+        if push_children {
+            self.sweep_stack.extend(
                 record
                     .prepaint_children
                     .drain(..)
@@ -383,7 +530,8 @@ impl FrameRecords {
     fn allocate(&mut self) -> FrameRecordId {
         let mut record = self.record_pool.pop().unwrap_or_default();
         record.last_used_frame = self.frame_generation;
-        record.flags = RecordFlags::default();
+        record.painted = false;
+        record.has_outer_groups = false;
         let id = self.records.insert(record);
         if self.tx_depth > 0 {
             self.allocated_in_tx.push(id);
@@ -392,15 +540,15 @@ impl FrameRecords {
     }
 
     #[inline]
-    pub(crate) fn push_element_state(&mut self, id: ElementStateId, prev_gen: u64) {
+    pub(crate) fn push_element_state(&mut self, id: ElementStateId, prev_owner: FrameRecordId) {
         self.records[self.current].element_states.push(id);
         if self.tx_depth > 0 {
-            self.touched_states_in_tx.push((id, prev_gen));
+            self.touched_states_in_tx.push((id, prev_owner));
         }
     }
 
     /// Allocates a new child record attached to the current record and makes it active
-    /// until [`Self::end_prepaint`].
+    /// until [`Self::end_record`].
     pub(crate) fn begin_prepaint(&mut self) -> FrameRecordId {
         let id = self.allocate();
         self.attach_prepaint_child(id);
@@ -418,7 +566,7 @@ impl FrameRecords {
         id
     }
 
-    pub(crate) fn end_prepaint(&mut self) {
+    pub(crate) fn end_record(&mut self) {
         if let Some(parent) = self.open.pop() {
             self.current = parent;
         }
@@ -438,9 +586,10 @@ impl FrameRecords {
             let prev = record.last_used_frame;
             if prev != self.frame_generation {
                 if self.tx_depth > 0 {
-                    self.reused_in_tx.push((id, prev));
+                    self.reused_in_tx.push((id, prev, record.painted));
                 }
                 record.last_used_frame = self.frame_generation;
+                record.painted = false;
             }
         }
     }
@@ -449,11 +598,8 @@ impl FrameRecords {
     /// attach deferred draw records to the root in priority order).
     pub(crate) fn attach_prepaint_child(&mut self, id: FrameRecordId) {
         let parent = self.current();
-        let hitbox_offset = parent.hitboxes.len() as u32;
-        parent.prepaint_children.push(PrepaintChild {
-            record: id,
-            hitbox_offset,
-        });
+        let offset = parent.hitboxes.len() as u32;
+        parent.prepaint_children.push(Child { record: id, offset });
     }
 
     /// Begins painting into `id` and inserts a child link + [`PaintOperation::Child`]
@@ -462,15 +608,6 @@ impl FrameRecords {
         self.attach_paint_child(id);
         self.open.push(self.current);
         self.current = id;
-        if let Some(record) = self.records.get_mut(id) {
-            record.flags.set_painted();
-        }
-    }
-
-    pub(crate) fn end_paint(&mut self) {
-        if let Some(parent) = self.open.pop() {
-            self.current = parent;
-        }
     }
 
     /// Reuses an already-painted record in exact paint order without re-running paint.
@@ -479,14 +616,14 @@ impl FrameRecords {
     }
 
     fn attach_paint_child(&mut self, id: FrameRecordId) {
+        if let Some(record) = self.records.get_mut(id) {
+            record.painted = true;
+        }
         let is_root = self.is_at_root();
         let current = self.current;
         let parent = &mut self.records[current];
-        let mouse_listener_offset = parent.mouse_listeners.len() as u32;
-        parent.paint_children.push(PaintChild {
-            record: id,
-            mouse_listener_offset,
-        });
+        let offset = parent.mouse_listeners.len() as u32;
+        parent.paint_children.push(Child { record: id, offset });
         // Root streams directly into Scene, so only non-root cached records buffer
         // `PaintOperation::Child` markers for later replay.
         if !is_root {
@@ -549,7 +686,9 @@ impl FrameRecords {
     }
 
     pub(crate) fn push_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: HitboxId) {
-        Self::sparse_entry(&mut self.window_control_hitboxes, self.current).push((area, hitbox));
+        let after = self.records[self.current].paint_children.len() as u32;
+        Self::sparse_entry(&mut self.window_control_hitboxes, self.current)
+            .push((after, (area, hitbox)));
     }
 
     #[inline]
@@ -707,11 +846,15 @@ impl FrameRecords {
             }
         }
 
-        // Restore `last_used_frame` on any cached records reused during the aborted attempt
-        // so they remain intact for a retry, and get swept at end-of-frame if never re-attached.
-        for (reused_id, prev_gen) in self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev() {
+        // Restore `last_used_frame` and `painted` on any cached records reused during the
+        // aborted attempt so they remain intact for a retry, and get swept at end-of-frame
+        // if never re-attached.
+        for (reused_id, prev_gen, prev_painted) in
+            self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev()
+        {
             if let Some(record) = self.records.get_mut(reused_id) {
                 record.last_used_frame = prev_gen;
+                record.painted = prev_painted;
             }
         }
 
@@ -728,7 +871,7 @@ impl FrameRecords {
             .drain(checkpoint.allocated_in_tx..)
             .collect();
         for new_id in newly_allocated {
-            self.remove_record_single(new_id, false, &mut freed, None);
+            self.remove_record_single(new_id, false, &mut freed, false);
         }
 
         if self.tx_depth == 0 {
@@ -766,7 +909,7 @@ impl FrameRecords {
         };
         let mut end = record.hitboxes.len();
         for child in record.prepaint_children.iter().rev() {
-            let start = (child.hitbox_offset as usize).min(end);
+            let start = (child.offset as usize).min(end);
             for hitbox in record.hitboxes[start..end].iter().rev() {
                 visit(hitbox)?;
             }
@@ -779,11 +922,12 @@ impl FrameRecords {
         ControlFlow::Continue(())
     }
 
-    /// Visits sparse prepaint-phase entries (tagged with `after_child`) in forward prepaint order.
-    fn walk_sparse_prepaint<'a, T: 'a>(
+    /// Visits interleaved sparse entries (tagged with `after_child`) in forward tree order.
+    fn walk_sparse_fwd<'a, T: 'a, A: smallvec::Array<Item = (u32, T)> + 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
+        children: fn(&FrameRecord) -> &[Child],
+        map: &'a SparseMap<SmallVec<A>>,
         visit: &mut impl FnMut(FrameRecordId, &'a T),
     ) {
         let Some(record) = self.records.get(id) else {
@@ -791,14 +935,14 @@ impl FrameRecords {
         };
         let entries = map.get(id).map(SmallVec::as_slice).unwrap_or(&[]);
         let mut entry_ix = 0;
-        for (child_ix, child) in record.prepaint_children.iter().enumerate() {
+        for (child_ix, child) in children(record).iter().enumerate() {
             while let Some((after, item)) = entries.get(entry_ix)
                 && (*after as usize) <= child_ix
             {
                 visit(id, item);
                 entry_ix += 1;
             }
-            self.walk_sparse_prepaint(child.record, map, visit);
+            self.walk_sparse_fwd(child.record, children, map, visit);
         }
         for (_, item) in &entries[entry_ix..] {
             visit(id, item);
@@ -823,36 +967,12 @@ impl FrameRecords {
         }
     }
 
-    /// Visits sparse prepaint-phase entries in reverse prepaint order (topmost first).
-    fn walk_sparse_prepaint_rev<'a, T: 'a>(
+    /// Visits interleaved sparse entries (tagged with `after_child`) in reverse order (topmost first).
+    fn walk_sparse_rev<'a, T: 'a, A: smallvec::Array<Item = (u32, T)> + 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
-        visit: &mut impl FnMut(&'a T) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        let Some(record) = self.records.get(id) else {
-            return ControlFlow::Continue(());
-        };
-        let entries = map.get(id).map(SmallVec::as_slice).unwrap_or(&[]);
-        let mut entry_end = entries.len();
-        for (child_ix, child) in record.prepaint_children.iter().enumerate().rev() {
-            while entry_end > 0 && (entries[entry_end - 1].0 as usize) > child_ix {
-                entry_end -= 1;
-                visit(&entries[entry_end].1)?;
-            }
-            self.walk_sparse_prepaint_rev(child.record, map, visit)?;
-        }
-        for (_, item) in entries[..entry_end].iter().rev() {
-            visit(item)?;
-        }
-        ControlFlow::Continue(())
-    }
-
-    /// Visits sparse paint-phase entries in reverse paint order (topmost first).
-    fn walk_sparse_paint_rev<'a, T: 'a>(
-        &'a self,
-        id: FrameRecordId,
-        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
+        children: fn(&FrameRecord) -> &[Child],
+        map: &'a SparseMap<SmallVec<A>>,
         visit: &mut impl FnMut(FrameRecordId, usize, &'a T) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
@@ -860,12 +980,12 @@ impl FrameRecords {
         };
         let entries = map.get(id).map(SmallVec::as_slice).unwrap_or(&[]);
         let mut entry_end = entries.len();
-        for (child_ix, child) in record.paint_children.iter().enumerate().rev() {
+        for (child_ix, child) in children(record).iter().enumerate().rev() {
             while entry_end > 0 && (entries[entry_end - 1].0 as usize) > child_ix {
                 entry_end -= 1;
                 visit(id, entry_end, &entries[entry_end].1)?;
             }
-            self.walk_sparse_paint_rev(child.record, map, visit)?;
+            self.walk_sparse_rev(child.record, children, map, visit)?;
         }
         for (ix, (_, item)) in entries[..entry_end].iter().enumerate().rev() {
             visit(id, ix, item)?;
@@ -877,7 +997,12 @@ impl FrameRecords {
         if self.deferred_draws.is_empty() {
             return;
         }
-        self.walk_sparse_prepaint(id, &self.deferred_draws, &mut |_, dd_id| out.push(*dd_id));
+        self.walk_sparse_fwd(
+            id,
+            |r| &r.prepaint_children,
+            &self.deferred_draws,
+            &mut |_, dd_id| out.push(*dd_id),
+        );
     }
 
     pub(crate) fn tooltip_requests_rev(&self) -> SmallVec<[TooltipRequest; 2]> {
@@ -885,10 +1010,15 @@ impl FrameRecords {
         if self.tooltip_requests.is_empty() {
             return requests;
         }
-        let _ = self.walk_sparse_prepaint_rev(self.root, &self.tooltip_requests, &mut |req| {
-            requests.push(req.clone());
-            ControlFlow::Continue(())
-        });
+        let _ = self.walk_sparse_rev(
+            self.root,
+            |r| &r.prepaint_children,
+            &self.tooltip_requests,
+            &mut |_, _, req| {
+                requests.push(req.clone());
+                ControlFlow::Continue(())
+            },
+        );
         requests
     }
 
@@ -899,8 +1029,12 @@ impl FrameRecords {
         if self.cursor_styles.is_empty() {
             return;
         }
-        let _ =
-            self.walk_sparse_paint_rev(self.root, &self.cursor_styles, &mut |_, _, req| visit(req));
+        let _ = self.walk_sparse_rev(
+            self.root,
+            |r| &r.paint_children,
+            &self.cursor_styles,
+            &mut |_, _, req| visit(req),
+        );
     }
 
     /// Takes the last painted input handler so it can be installed on the platform window,
@@ -911,14 +1045,19 @@ impl FrameRecords {
             return None;
         }
         let mut found = None;
-        let _ = self.walk_sparse_paint_rev(self.root, &self.input_handlers, &mut |id, ix, slot| {
-            if slot.is_present() {
-                found = Some((id, ix));
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
+        let _ = self.walk_sparse_rev(
+            self.root,
+            |r| &r.paint_children,
+            &self.input_handlers,
+            &mut |id, ix, slot| {
+                if slot.is_present() {
+                    found = Some((id, ix));
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
         let (record_id, ix) = found?;
         self.taken_input_handler = Some((record_id, ix));
         self.input_handlers
@@ -949,31 +1088,12 @@ impl FrameRecords {
         if self.tab_stops.is_empty() {
             return;
         }
-        self.replay_record_tab_stops(self.root, tab_stops);
-    }
-
-    fn replay_record_tab_stops(&self, id: FrameRecordId, tab_stops: &mut TabStopMap) {
-        let Some(record) = self.records.get(id) else {
-            return;
-        };
-        let entries = self
-            .tab_stops
-            .get(id)
-            .map(SmallVec::as_slice)
-            .unwrap_or(&[]);
-        let mut entry_ix = 0;
-        for (child_ix, child) in record.paint_children.iter().enumerate() {
-            while let Some((after, op)) = entries.get(entry_ix)
-                && (*after as usize) <= child_ix
-            {
-                tab_stops.apply(op);
-                entry_ix += 1;
-            }
-            self.replay_record_tab_stops(child.record, tab_stops);
-        }
-        for (_, op) in &entries[entry_ix..] {
-            tab_stops.apply(op);
-        }
+        self.walk_sparse_fwd(
+            self.root,
+            |r| &r.paint_children,
+            &self.tab_stops,
+            &mut |_, op| tab_stops.apply(op),
+        );
     }
 
     pub(super) fn collect_painted_images(&self, out: &mut Vec<ImageTileKey>) {
@@ -991,9 +1111,12 @@ impl FrameRecords {
     ) {
         out.clear();
         if !self.window_control_hitboxes.is_empty() {
-            self.walk_paint_sparse(self.root, &self.window_control_hitboxes, &mut |controls| {
-                out.extend_from_slice(controls);
-            });
+            self.walk_sparse_fwd(
+                self.root,
+                |r| &r.paint_children,
+                &self.window_control_hitboxes,
+                &mut |_, &entry| out.push(entry),
+            );
         }
     }
 
@@ -1018,13 +1141,14 @@ impl FrameRecords {
             return;
         }
         let mut ordered = SmallVec::<[(FrameRecordId, NativeViewId, usize); 4]>::new();
-        self.walk_sparse_prepaint(self.root, &self.native_view_hitboxes, &mut |record_id,
-                                                                               &(
-            native_id,
-            hitbox_ix,
-        )| {
-            ordered.push((record_id, native_id, hitbox_ix))
-        });
+        self.walk_sparse_fwd(
+            self.root,
+            |r| &r.prepaint_children,
+            &self.native_view_hitboxes,
+            &mut |record_id, &(native_id, hitbox_ix)| {
+                ordered.push((record_id, native_id, hitbox_ix))
+            },
+        );
         let mut seen = FxHashSet::default();
         for (record_id, native_id, hitbox_ix) in ordered {
             if let Some(hitbox) = self
@@ -1048,13 +1172,12 @@ impl FrameRecords {
             return false;
         }
         let mut ordered = SmallVec::<[(FrameRecordId, usize); 4]>::new();
-        self.walk_sparse_prepaint(self.root, &self.native_view_hitboxes, &mut |record_id,
-                                                                               &(
-            _,
-            hitbox_ix,
-        )| {
-            ordered.push((record_id, hitbox_ix))
-        });
+        self.walk_sparse_fwd(
+            self.root,
+            |r| &r.prepaint_children,
+            &self.native_view_hitboxes,
+            &mut |record_id, &(_, hitbox_ix)| ordered.push((record_id, hitbox_ix)),
+        );
         let mut changed = false;
         for (record_id, hitbox_ix) in ordered {
             if let Some(hitbox) = self
@@ -1089,19 +1212,19 @@ impl FrameRecords {
         }
     }
 
-    /// Takes the mouse listeners of `id` and its child offsets so listeners can run with
+    /// Takes the mouse listeners of `id` and its paint child count so listeners can run with
     /// mutable access to [`super::Window`], then put back via [`Self::restore_mouse_listeners`].
     pub(crate) fn take_mouse_listeners(
         &mut self,
         id: FrameRecordId,
-    ) -> Option<(Vec<AnyMouseListener>, SmallVec<[(FrameRecordId, usize); 8]>)> {
+    ) -> Option<(Vec<AnyMouseListener>, usize)> {
         let record = self.records.get_mut(id)?;
-        let children = record
-            .paint_children
-            .iter()
-            .map(|child| (child.record, child.mouse_listener_offset as usize))
-            .collect();
-        Some((mem::take(&mut record.mouse_listeners), children))
+        let child_count = record.paint_children.len();
+        Some((mem::take(&mut record.mouse_listeners), child_count))
+    }
+
+    pub(crate) fn paint_child(&self, id: FrameRecordId, index: usize) -> Option<Child> {
+        self.records.get(id)?.paint_children.get(index).copied()
     }
 
     pub(crate) fn restore_mouse_listeners(
@@ -1166,9 +1289,12 @@ impl FrameRecords {
         if self.tooltip_requests.is_empty() {
             return out;
         }
-        self.walk_sparse_prepaint(self.root, &self.tooltip_requests, &mut |_, _| {
-            out.push(true);
-        });
+        self.walk_sparse_fwd(
+            self.root,
+            |r| &r.prepaint_children,
+            &self.tooltip_requests,
+            &mut |_, _| out.push(true),
+        );
         out
     }
 
@@ -1178,10 +1304,15 @@ impl FrameRecords {
         if self.input_handlers.is_empty() {
             return out;
         }
-        let _ = self.walk_sparse_paint_rev(self.root, &self.input_handlers, &mut |_, _, slot| {
-            out.push(slot.is_present());
-            ControlFlow::Continue(())
-        });
+        let _ = self.walk_sparse_rev(
+            self.root,
+            |r| &r.paint_children,
+            &self.input_handlers,
+            &mut |_, _, slot| {
+                out.push(slot.is_present());
+                ControlFlow::Continue(())
+            },
+        );
         out.reverse();
         out
     }
@@ -1209,9 +1340,9 @@ mod tests {
         // Frame 1: root -> reused_child (painted so it is reusable).
         let prev_root = records.begin_frame();
         let reused_child = records.begin_prepaint();
-        records.end_prepaint();
+        records.end_record();
         records.begin_paint(reused_child);
-        records.end_paint();
+        records.end_record();
         let mut freed = FreedRecords::default();
         records.finish_frame(prev_root, &mut freed);
         assert!(records.is_reusable(reused_child));
@@ -1222,14 +1353,15 @@ mod tests {
         let checkpoint = records.checkpoint();
         let new_mid = records.begin_prepaint();
         records.reuse_prepaint(reused_child);
-        records.end_prepaint();
+        records.end_record();
 
         let _rolled_back = records.rollback_checkpoint(checkpoint);
         assert!(records.get(new_mid).is_none());
         assert!(records.is_reusable(reused_child));
 
-        // Re-attaching `reused_child` on the retry keeps it alive past `finish_frame`.
+        // Re-attaching `reused_child` on the retry keeps it alive and reusable past `finish_frame`.
         records.reuse_prepaint(reused_child);
+        records.reuse_paint(reused_child);
         freed.clear();
         records.finish_frame(prev_root, &mut freed);
         assert!(records.is_reusable(reused_child));
@@ -1257,7 +1389,7 @@ mod tests {
             ids.push(records.begin_prepaint());
         }
         for _ in 0..DEPTH {
-            records.end_prepaint();
+            records.end_record();
         }
         let mut freed = FreedRecords::default();
         records.finish_frame(prev_root, &mut freed);

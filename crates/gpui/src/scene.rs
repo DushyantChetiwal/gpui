@@ -13,7 +13,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -96,6 +97,8 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
+    sort_keys: Vec<(u64, u32)>,
 }
 
 #[expect(missing_docs)]
@@ -242,18 +245,18 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(primitive.into());
+        self.try_insert_primitive(Cow::Owned(primitive.into()));
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
 
         let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = &primitive
+        if let Primitive::NativeView(native_view) = primitive.as_ref()
             && !self
                 .native_view_paint_order
                 .iter()
@@ -269,7 +272,7 @@ impl Scene {
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
             let index = self.layer_primitives.len();
-            self.layer_primitives.push(primitive);
+            self.layer_primitives.push(primitive.into_owned());
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
                 _ => layer.primitives.push(index..index + 1),
@@ -318,12 +321,6 @@ impl Scene {
         }
     }
 
-    #[cfg(feature = "bench-support")]
-    #[doc(hidden)]
-    pub fn replay_recorded_operations(&mut self, operations: &RecordedOperations) {
-        self.replay_operations(&operations.operations, &mut |_, _| {});
-    }
-
     pub(crate) fn replay_operations<C: Copy>(
         &mut self,
         mut operations: &[PaintOperation<C>],
@@ -332,7 +329,7 @@ impl Scene {
         while let [operation, rest @ ..] = operations {
             match operation {
                 PaintOperation::Primitive(primitive) => {
-                    self.replay_primitive(primitive);
+                    self.try_insert_primitive(Cow::Borrowed(primitive));
                     operations = rest;
                 }
                 PaintOperation::AnimatedSprite(sprite, animation) => {
@@ -377,41 +374,6 @@ impl Scene {
         }
     }
 
-    fn replay_primitive(&mut self, primitive: &Primitive) {
-        let clipped_bounds = primitive.clipped_bounds();
-        if clipped_bounds.is_empty() {
-            return;
-        }
-        let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = primitive
-            && !self
-                .native_view_paint_order
-                .iter()
-                .any(|(id, _)| *id == native_view.id)
-        {
-            self.native_view_paint_order
-                .push((native_view.id, native_view.hitbox_id));
-        }
-        if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
-            self.layer_primitives.push(primitive.clone());
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
-        } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(primitive, order);
-        }
-    }
-
     pub(crate) fn insert_animated_sprite(
         &mut self,
         mut sprite: MonochromeSprite,
@@ -419,14 +381,14 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        if self.try_insert_primitive(sprite.into()) {
+        if self.try_insert_primitive(Cow::Owned(sprite.into())) {
             self.animations.push(animation);
         }
     }
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
-        let keys = &mut Vec::new();
+        let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
@@ -690,48 +652,6 @@ impl OpenLayer {
                 len: self.len,
             });
         }
-    }
-}
-
-/// Recorded paint operations for benchmarking [`Scene::replay_recorded_operations`].
-#[cfg(feature = "bench-support")]
-#[doc(hidden)]
-#[derive(Default)]
-pub struct RecordedOperations {
-    operations: Vec<PaintOperation<()>>,
-    open_layers: SmallVec<[OpenLayer; 4]>,
-}
-
-#[cfg(feature = "bench-support")]
-impl RecordedOperations {
-    /// Records a layer start.
-    pub fn push_layer(&mut self) {
-        if let Some(outer) = self.open_layers.last_mut() {
-            outer.invalidate();
-        }
-        self.open_layers.push(OpenLayer::new(self.operations.len()));
-        self.operations.push(PaintOperation::StartLayer);
-    }
-
-    /// Records a layer end.
-    pub fn pop_layer(&mut self) {
-        if let Some(layer) = self.open_layers.pop() {
-            layer.finish(&mut self.operations);
-        }
-        self.operations.push(PaintOperation::EndLayer);
-    }
-
-    /// Records a primitive.
-    pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let primitive = primitive.into();
-        let clipped_bounds = primitive.clipped_bounds();
-        if clipped_bounds.is_empty() {
-            return;
-        }
-        if let Some(layer) = self.open_layers.last_mut() {
-            layer.record_primitive(&primitive, clipped_bounds);
-        }
-        self.operations.push(PaintOperation::Primitive(primitive));
     }
 }
 
