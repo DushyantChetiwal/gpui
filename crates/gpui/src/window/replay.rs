@@ -5,7 +5,7 @@ use crate::{
     TextStyle, Window,
 };
 use gpui_util::collections::FxHashSet;
-use std::{mem, ops::Range};
+use std::ops::Range;
 
 struct ViewRecording {
     record: FrameRecordId,
@@ -86,21 +86,18 @@ impl Window {
                     }
 
                     let layout_start = window.text_system.layout_index();
-                    let (record, (element, accessed_entities)) =
-                        window.with_view_refresh(|window| {
-                            window.record_prepaint(|window| {
-                                cx.detect_accessed_entities(|cx| {
-                                    let mut element = render(window, cx);
-                                    element.layout_as_root(
-                                        Size::<AvailableSpace>::from(bounds.size),
-                                        window,
-                                        cx,
-                                    );
-                                    element.prepaint_at(bounds.origin, window, cx);
-                                    element
-                                })
-                            })
-                        });
+                    let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
+                        cx.detect_accessed_entities(|cx| {
+                            let mut element = render(window, cx);
+                            element.layout_as_root(
+                                Size::<AvailableSpace>::from(bounds.size),
+                                window,
+                                cx,
+                            );
+                            element.prepaint_at(bounds.origin, window, cx);
+                            element
+                        })
+                    });
                     let prepaint_layouts = (
                         window.rendered_frame.records.generation(),
                         layout_start..window.text_system.layout_index(),
@@ -150,12 +147,10 @@ impl Window {
                     // output and schedule a correction if replay used a different opacity.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
-                        let accessed_entities = window.with_view_refresh(|window| {
-                            window.record_paint(recording.record, |window| {
-                                let ((), accessed_entities) =
-                                    cx.detect_accessed_entities(|cx| element.paint(window, cx));
-                                accessed_entities
-                            })
+                        let accessed_entities = window.record_paint(recording.record, |window| {
+                            let ((), accessed_entities) =
+                                cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                            accessed_entities
                         });
                         recording.accessed_entities.extend(accessed_entities);
                         recording.paint_layouts = (
@@ -173,13 +168,5 @@ impl Window {
                 },
             );
         });
-    }
-
-    #[inline]
-    fn with_view_refresh<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
-        let refreshing = mem::replace(&mut self.refreshing, true);
-        let result = draw(self);
-        self.refreshing = refreshing;
-        result
     }
 }
