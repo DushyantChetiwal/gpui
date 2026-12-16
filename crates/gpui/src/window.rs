@@ -90,7 +90,8 @@ use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
-    DeferredDrawId, FrameRecordId, FrameRecords, FrameRecordsCheckpoint, FreedRecords,
+    DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords, FrameRecordsCheckpoint,
+    FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -800,10 +801,23 @@ pub(crate) struct DeferredDraw {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+pub(crate) struct ElementStateSlot {
+    pub(crate) key: (GlobalElementId, TypeId),
+    value: Option<ElementStateBox>,
+    last_used_frame: u64,
+    owner: FrameRecordId,
+}
+
+enum ElementStateHandle {
+    Existing(ElementStateId),
+    New((GlobalElementId, TypeId)),
+}
+
 pub(crate) struct Frame {
     focus: Option<FocusId>,
     window_active: bool,
-    pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
+    pub(crate) element_states: SlotMap<ElementStateId, ElementStateSlot>,
+    element_state_ids: FxHashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>>,
     pub(crate) records: FrameRecords,
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -887,6 +901,12 @@ impl PrepaintCheckpoint {
             .rendered_frame
             .records
             .extend_layout_scopes(freed.layout_scopes);
+        for (state_id, prev_gen) in freed.rolled_back_element_states.into_iter().rev() {
+            if let Some(slot) = window.rendered_frame.element_states.get_mut(state_id) {
+                slot.last_used_frame = prev_gen;
+            }
+            window.rolled_back_element_states.push(state_id);
+        }
         window
             .rolled_back_element_states
             .extend(freed.element_states);
@@ -949,7 +969,8 @@ impl Frame {
         Frame {
             focus: None,
             window_active: false,
-            element_states: FxHashMap::default(),
+            element_states: SlotMap::with_key(),
+            element_state_ids: FxHashMap::default(),
             records: FrameRecords::default(),
             dispatch_tree,
             scene: Scene::default(),
@@ -1221,8 +1242,8 @@ pub struct Window {
     focused_text_input: Option<FocusId>,
     image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
-    touched_element_states: FxHashSet<(GlobalElementId, TypeId)>,
-    rolled_back_element_states: Vec<(GlobalElementId, TypeId)>,
+    freed_records: FreedRecords,
+    rolled_back_element_states: Vec<ElementStateId>,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
@@ -2437,7 +2458,7 @@ impl Window {
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
-            touched_element_states: FxHashSet::default(),
+            freed_records: FreedRecords::default(),
             rolled_back_element_states: Vec::new(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
@@ -3891,7 +3912,7 @@ impl Window {
             self.draw_roots(cx);
         }
 
-        let freed = self.sweep_freed_records(prev_root);
+        self.sweep_freed_records(prev_root);
 
         self.dirty_views.clear();
         self.rendered_frame.window_active = self.active.get();
@@ -3922,7 +3943,7 @@ impl Window {
             self.layout_engine
                 .as_mut()
                 .unwrap()
-                .clear_dropping(&freed.layout_scopes);
+                .clear_dropping(&self.freed_records.layout_scopes);
         }
         self.text_system().finish_frame();
 
@@ -4009,33 +4030,36 @@ impl Window {
         arena_scope.exit(&cx.element_arena)
     }
 
-    fn sweep_freed_records(&mut self, prev_root: FrameRecordId) -> FreedRecords {
-        let mut freed = FreedRecords::default();
+    fn sweep_freed_records(&mut self, prev_root: FrameRecordId) {
+        let current_gen = self.rendered_frame.records.generation();
+        self.freed_records.clear();
         self.rendered_frame
             .records
-            .finish_frame(prev_root, &mut freed);
+            .finish_frame(prev_root, &mut self.freed_records);
         self.rendered_frame
             .dispatch_tree
-            .free_nodes(freed.dispatch_nodes.drain(..));
-        for dd_id in freed.deferred_draws.drain(..) {
+            .free_nodes(self.freed_records.dispatch_nodes.drain(..));
+        for dd_id in self.freed_records.deferred_draws.drain(..) {
             self.rendered_frame.deferred_draws.remove(dd_id);
         }
-        if !freed.element_states.is_empty() || !self.rolled_back_element_states.is_empty() {
-            self.rendered_frame
-                .records
-                .collect_newly_drawn_element_states(&mut self.touched_element_states);
-            for key in freed
-                .element_states
-                .drain(..)
-                .chain(self.rolled_back_element_states.drain(..))
+        for id in self
+            .freed_records
+            .element_states
+            .drain(..)
+            .chain(self.rolled_back_element_states.drain(..))
+        {
+            if let Some(slot) = self.rendered_frame.element_states.get(id)
+                && slot.last_used_frame != current_gen
             {
-                if !self.touched_element_states.contains(&key) {
-                    self.rendered_frame.element_states.remove(&key);
+                let slot = self.rendered_frame.element_states.remove(id).unwrap();
+                if let Some(entries) = self.rendered_frame.element_state_ids.get_mut(&slot.key.0) {
+                    entries.retain(|&mut (ty, entry_id)| !(ty == slot.key.1 && entry_id == id));
+                    if entries.is_empty() {
+                        self.rendered_frame.element_state_ids.remove(&slot.key.0);
+                    }
                 }
             }
-            self.touched_element_states.clear();
         }
-        freed
     }
 
     fn invalidate_entities(&mut self) {
@@ -8024,24 +8048,77 @@ impl Window {
         &mut self,
         global_id: &GlobalElementId,
         state_type: TypeId,
-    ) -> ((GlobalElementId, TypeId), Option<ElementStateBox>) {
-        let key = (global_id.clone(), state_type);
-        self.rendered_frame
-            .records
-            .current()
-            .element_states
-            .push(key.clone());
-        let state = self.rendered_frame.element_states.remove(&key);
-        (key, state)
+    ) -> (ElementStateHandle, Option<ElementStateBox>) {
+        if let Some(id) = self
+            .rendered_frame
+            .element_state_ids
+            .get(global_id)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find_map(|&(ty, id)| (ty == state_type).then_some(id))
+            })
+        {
+            let current_gen = self.rendered_frame.records.generation();
+            let current_record = self.rendered_frame.records.current_id();
+            let slot = &mut self.rendered_frame.element_states[id];
+            let prev_gen = slot.last_used_frame;
+            let prev_owner = slot.owner;
+            slot.last_used_frame = current_gen;
+            slot.owner = current_record;
+            let state = slot.value.take();
+            if prev_gen != current_gen || prev_owner != current_record {
+                self.rendered_frame.records.push_element_state(id, prev_gen);
+            }
+            return (ElementStateHandle::Existing(id), state);
+        }
+        (
+            ElementStateHandle::New((global_id.clone(), state_type)),
+            None,
+        )
     }
 
     #[inline(never)]
-    fn insert_element_state(
-        &mut self,
-        key: (GlobalElementId, TypeId),
-        state: ElementStateBox,
-    ) -> Option<ElementStateBox> {
-        self.rendered_frame.element_states.insert(key, state)
+    fn insert_element_state(&mut self, handle: ElementStateHandle, state: ElementStateBox) {
+        match handle {
+            ElementStateHandle::Existing(id) => {
+                if let Some(slot) = self.rendered_frame.element_states.get_mut(id) {
+                    slot.value = Some(state);
+                }
+            }
+            ElementStateHandle::New((global_id, state_type)) => {
+                let current_gen = self.rendered_frame.records.generation();
+                let current_record = self.rendered_frame.records.current_id();
+                if let Some(id) = self
+                    .rendered_frame
+                    .element_state_ids
+                    .get(&global_id)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .find_map(|&(ty, id)| (ty == state_type).then_some(id))
+                    })
+                {
+                    let slot = &mut self.rendered_frame.element_states[id];
+                    slot.value = Some(state);
+                    slot.last_used_frame = current_gen;
+                    slot.owner = current_record;
+                    return;
+                }
+                let id = self.rendered_frame.element_states.insert(ElementStateSlot {
+                    key: (global_id.clone(), state_type),
+                    value: Some(state),
+                    last_used_frame: current_gen,
+                    owner: current_record,
+                });
+                self.rendered_frame
+                    .element_state_ids
+                    .entry(global_id)
+                    .or_default()
+                    .push((state_type, id));
+                self.rendered_frame.records.push_element_state(id, 0);
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -8079,7 +8156,7 @@ impl Window {
             .records
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);
 
-        let _ = self.sweep_freed_records(prev_root);
+        self.sweep_freed_records(prev_root);
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();

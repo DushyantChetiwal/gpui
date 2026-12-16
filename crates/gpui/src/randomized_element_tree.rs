@@ -3637,9 +3637,9 @@ mod tests {
                 element_ids: window
                     .rendered_frame
                     .element_states
-                    .keys()
-                    .filter_map(|(global_id, _)| {
-                        let ElementId::NamedInteger(name, element_id) = global_id.last()? else {
+                    .values()
+                    .filter_map(|slot| {
+                        let ElementId::NamedInteger(name, element_id) = slot.key.0.last()? else {
                             return None;
                         };
                         (name.as_ref() == "randomized-element")

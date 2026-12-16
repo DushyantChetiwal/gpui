@@ -2,11 +2,11 @@
 //!
 //! Each cached view, each deferred draw, and the window root owns a [`FrameRecord`]
 //! stored in a [`SlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
-//! `paint_operations`, `dispatch_nodes`, `element_states`) live directly on
-//! [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
+//! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
+//! on [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
 //! `cursor_styles`, `tab_stops`, `painted_images`, `window_control_hitboxes`,
-//! `native_view_hitboxes`, `layout_scopes`, `debug_bounds`) live in
-//! [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
+//! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
+//! pay zero bytes and absent lanes skip in O(1).
 
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
@@ -16,7 +16,7 @@ use super::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Bounds, Pixels};
 use crate::{
-    GlobalElementId, MonochromeSprite, NativeViewId, Scene, WindowControlArea,
+    MonochromeSprite, NativeViewId, Scene, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{PaintOperation, Primitive, SpriteAnimation, collapse_flat_layer},
@@ -24,7 +24,7 @@ use crate::{
 use gpui_util::collections::FxHashSet;
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
-use std::{any::TypeId, mem, ops::ControlFlow};
+use std::{mem, ops::ControlFlow};
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -32,6 +32,9 @@ new_key_type! {
 
     /// Generational identifier for a [`super::DeferredDraw`] stored on a [`super::Frame`].
     pub(crate) struct DeferredDrawId;
+
+    /// Generational identifier for an element state slot stored on [`super::Frame`].
+    pub(crate) struct ElementStateId;
 }
 
 /// Bitflags stored compactly on each [`FrameRecord`].
@@ -74,9 +77,20 @@ pub(crate) struct PaintChild {
 #[derive(Default)]
 pub(crate) struct FreedRecords {
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
-    pub(crate) element_states: Vec<(GlobalElementId, TypeId)>,
+    pub(crate) element_states: Vec<ElementStateId>,
+    pub(crate) rolled_back_element_states: Vec<(ElementStateId, u64)>,
     pub(crate) deferred_draws: Vec<DeferredDrawId>,
     pub(crate) layout_scopes: Vec<PathHash>,
+}
+
+impl FreedRecords {
+    pub(crate) fn clear(&mut self) {
+        self.dispatch_nodes.clear();
+        self.element_states.clear();
+        self.rolled_back_element_states.clear();
+        self.deferred_draws.clear();
+        self.layout_scopes.clear();
+    }
 }
 
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
@@ -87,10 +101,10 @@ pub(crate) struct FrameRecord {
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
-    pub(crate) element_states: Vec<(GlobalElementId, TypeId)>,
+    pub(crate) element_states: Vec<ElementStateId>,
+    pub(crate) layout_scopes: Vec<PathHash>,
     pub(crate) prepaint_children: Vec<PrepaintChild>,
     pub(crate) paint_children: Vec<PaintChild>,
-    created_frame: u64,
     last_used_frame: u64,
     pub(crate) flags: RecordFlags,
 }
@@ -107,6 +121,7 @@ pub(crate) struct FrameRecordsCheckpoint {
     native_view_hitboxes: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
+    touched_states_in_tx: usize,
 }
 
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
@@ -125,6 +140,7 @@ pub(crate) struct FrameRecords {
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
     reused_in_tx: Vec<(FrameRecordId, u64)>,
+    touched_states_in_tx: Vec<(ElementStateId, u64)>,
     taken_input_handler: Option<(FrameRecordId, usize)>,
 
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
@@ -142,7 +158,6 @@ pub(crate) struct FrameRecords {
         SparseSecondaryMap<FrameRecordId, SmallVec<[(WindowControlArea, HitboxId); 1]>>,
     native_view_hitboxes:
         SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
-    layout_scopes: SparseSecondaryMap<FrameRecordId, SmallVec<[PathHash; 2]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseSecondaryMap<FrameRecordId, Vec<(String, Bounds<Pixels>)>>,
 }
@@ -163,6 +178,7 @@ impl Default for FrameRecords {
             tx_depth: 0,
             allocated_in_tx: Vec::new(),
             reused_in_tx: Vec::new(),
+            touched_states_in_tx: Vec::new(),
             taken_input_handler: None,
             tooltip_requests: SparseSecondaryMap::new(),
             deferred_draws: SparseSecondaryMap::new(),
@@ -172,7 +188,6 @@ impl Default for FrameRecords {
             painted_images: SparseSecondaryMap::new(),
             window_control_hitboxes: SparseSecondaryMap::new(),
             native_view_hitboxes: SparseSecondaryMap::new(),
-            layout_scopes: SparseSecondaryMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseSecondaryMap::new(),
         }
@@ -182,6 +197,11 @@ impl Default for FrameRecords {
 impl FrameRecords {
     pub(crate) fn root(&self) -> FrameRecordId {
         self.root
+    }
+
+    #[inline]
+    pub(crate) fn current_id(&self) -> FrameRecordId {
+        self.current
     }
 
     #[inline]
@@ -220,7 +240,6 @@ impl FrameRecords {
         let prev_root = self.root;
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
         let mut root_record = self.root_pool.take().unwrap_or_default();
-        root_record.created_frame = self.frame_generation;
         root_record.last_used_frame = self.frame_generation;
         root_record.flags = RecordFlags::default();
         let new_root = self.records.insert(root_record);
@@ -231,6 +250,7 @@ impl FrameRecords {
         self.tx_depth = 0;
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
+        self.touched_states_in_tx.clear();
         prev_root
     }
 
@@ -262,6 +282,7 @@ impl FrameRecords {
         record.paint_operations.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
+        record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
         record.flags = RecordFlags::default();
@@ -284,9 +305,7 @@ impl FrameRecords {
         };
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
-        if let Some(scopes) = self.layout_scopes.remove(id) {
-            freed.layout_scopes.extend(scopes);
-        }
+        freed.layout_scopes.append(&mut record.layout_scopes);
         if let Some(mut draws) = self.deferred_draws.remove(id) {
             freed
                 .deferred_draws
@@ -319,7 +338,6 @@ impl FrameRecords {
 
     fn allocate(&mut self) -> FrameRecordId {
         let mut record = self.record_pool.pop().unwrap_or_default();
-        record.created_frame = self.frame_generation;
         record.last_used_frame = self.frame_generation;
         record.flags = RecordFlags::default();
         let id = self.records.insert(record);
@@ -327,6 +345,14 @@ impl FrameRecords {
             self.allocated_in_tx.push(id);
         }
         id
+    }
+
+    #[inline]
+    pub(crate) fn push_element_state(&mut self, id: ElementStateId, prev_gen: u64) {
+        self.records[self.current].element_states.push(id);
+        if self.tx_depth > 0 {
+            self.touched_states_in_tx.push((id, prev_gen));
+        }
     }
 
     /// Allocates a new child record attached to the current record and makes it active
@@ -482,15 +508,13 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.window_control_hitboxes, self.current).push((area, hitbox));
     }
 
+    #[inline]
     pub(crate) fn push_layout_scope(&mut self, scope: PathHash) {
-        Self::sparse_entry(&mut self.layout_scopes, self.current).push(scope);
+        self.records[self.current].layout_scopes.push(scope);
     }
 
     pub(crate) fn extend_layout_scopes(&mut self, scopes: impl IntoIterator<Item = PathHash>) {
-        let mut iter = scopes.into_iter().peekable();
-        if iter.peek().is_some() {
-            Self::sparse_entry(&mut self.layout_scopes, self.current).extend(iter);
-        }
+        self.records[self.current].layout_scopes.extend(scopes);
     }
 
     pub(super) fn contains_painted_image(&self, key: ImageTileKey) -> bool {
@@ -565,6 +589,7 @@ impl FrameRecords {
                 .map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
+            touched_states_in_tx: self.touched_states_in_tx.len(),
         }
     }
 
@@ -573,6 +598,7 @@ impl FrameRecords {
         if self.tx_depth == 0 {
             self.allocated_in_tx.clear();
             self.reused_in_tx.clear();
+            self.touched_states_in_tx.clear();
         }
     }
 
@@ -627,6 +653,11 @@ impl FrameRecords {
             }
         }
 
+        freed.rolled_back_element_states.extend(
+            self.touched_states_in_tx
+                .drain(checkpoint.touched_states_in_tx..),
+        );
+
         // Free only records freshly allocated during the aborted transaction.
         let newly_allocated: Vec<_> = self
             .allocated_in_tx
@@ -639,6 +670,7 @@ impl FrameRecords {
         if self.tx_depth == 0 {
             self.allocated_in_tx.clear();
             self.reused_in_tx.clear();
+            self.touched_states_in_tx.clear();
         }
         freed
     }
@@ -1017,33 +1049,6 @@ impl FrameRecords {
     ) {
         if let Some(record) = self.records.get_mut(id) {
             record.mouse_listeners = listeners;
-        }
-    }
-
-    /// Collects all element-state keys touched by newly allocated records in the current frame,
-    /// stopping at reused subtrees.
-    pub(crate) fn collect_newly_drawn_element_states(
-        &self,
-        out: &mut FxHashSet<(GlobalElementId, TypeId)>,
-    ) {
-        out.clear();
-        self.collect_record_element_states(self.root, out);
-    }
-
-    fn collect_record_element_states(
-        &self,
-        id: FrameRecordId,
-        out: &mut FxHashSet<(GlobalElementId, TypeId)>,
-    ) {
-        let Some(record) = self.records.get(id) else {
-            return;
-        };
-        if record.created_frame != self.frame_generation {
-            return;
-        }
-        out.extend(record.element_states.iter().cloned());
-        for child in &record.prepaint_children {
-            self.collect_record_element_states(child.record, out);
         }
     }
 
