@@ -567,7 +567,7 @@ impl FrameRecords {
             .any(|images| images.contains(&key))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
     }

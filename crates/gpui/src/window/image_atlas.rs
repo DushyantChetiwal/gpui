@@ -419,8 +419,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::window::tests::PaintTestView;
-    use super::frame_records::FrameRecords;
-use crate::{
+    use crate::{
         AppContext as _, AtlasKey, Bounds, ContentMask, Context, Corners, DevicePixels, Entity,
         FontId, GlyphId, IntoElement, ParentElement, Pixels, PlatformAtlas as _, Point, Render,
         RenderGlyphParams, RenderImage, RenderSvgParams, ScaledPixels, SharedString, Styled,
