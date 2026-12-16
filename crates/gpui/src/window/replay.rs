@@ -1,4 +1,5 @@
-use crate::window::{PaintIndex, PrepaintStateIndex};
+use crate::text_system::LineLayoutIndex;
+use crate::window::frame_records::FrameRecordId;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
     TextStyle, Window,
@@ -7,22 +8,12 @@ use gpui_util::collections::FxHashSet;
 use std::{mem, ops::Range};
 
 struct ViewRecording {
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint: ViewPaint,
+    record: FrameRecordId,
+    prepaint_layouts: (u64, Range<LineLayoutIndex>),
+    paint_layouts: (u64, Range<LineLayoutIndex>),
     cache_key: ViewCacheKey,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
-}
-
-/// Prepaint may be retried or never followed by paint. Only a completed
-/// recording indexes both buffers of the same frame.
-enum ViewPaint {
-    Pending,
-    Replaying(Range<PaintIndex>),
-    Recorded {
-        frame: u64,
-        range: Range<PaintIndex>,
-    },
 }
 
 struct ViewCacheKey {
@@ -52,10 +43,6 @@ impl ViewCacheKey {
 }
 
 impl Window {
-    pub(super) fn begin_replay_frame(&mut self) {
-        self.next_frame.generation = self.rendered_frame.generation.wrapping_add(1);
-    }
-
     #[inline(never)]
     pub(crate) fn prepaint_view(
         &mut self,
@@ -85,24 +72,23 @@ impl Window {
                     };
 
                     if let Some(mut recording) = recording
-                        && let ViewPaint::Recorded { frame, range } = recording.paint
-                        && frame == window.rendered_frame.generation
+                        && window.rendered_frame.records.is_reusable(recording.record)
                         && recording.cache_key.matches(&cache_key)
                         && !window.dirty_views.contains(&entity_id)
                         && !window.refreshing
                     {
-                        let ((), prepaint_range) = window.capture_prepaint(|window| {
-                            window.reuse_prepaint(recording.prepaint_range.clone());
-                            cx.replay_accessed_entities(&recording.accessed_entities);
-                        });
-                        recording.prepaint_range = prepaint_range;
-                        recording.paint = ViewPaint::Replaying(range);
+                        window.reuse_prepaint_record(
+                            recording.record,
+                            &mut recording.prepaint_layouts,
+                        );
+                        cx.replay_accessed_entities(&recording.accessed_entities);
                         return (None, recording);
                     }
 
-                    let ((element, accessed_entities), prepaint_range) =
+                    let layout_start = window.text_system.layout_index();
+                    let (record, (element, accessed_entities)) =
                         window.with_view_refresh(|window| {
-                            window.capture_prepaint(|window| {
+                            window.record_prepaint(|window| {
                                 cx.detect_accessed_entities(|cx| {
                                     let mut element = render(window, cx);
                                     element.layout_as_root(
@@ -115,12 +101,20 @@ impl Window {
                                 })
                             })
                         });
+                    let prepaint_layouts = (
+                        window.rendered_frame.records.generation(),
+                        layout_start..window.text_system.layout_index(),
+                    );
 
                     (
                         Some(element),
                         ViewRecording {
-                            prepaint_range,
-                            paint: ViewPaint::Pending,
+                            record,
+                            prepaint_layouts,
+                            paint_layouts: (
+                                0,
+                                LineLayoutIndex::default()..LineLayoutIndex::default(),
+                            ),
                             cache_key,
                             accessed_entities,
                         },
@@ -149,57 +143,36 @@ impl Window {
                 global_id.unwrap(),
                 |recording, window| {
                     let mut recording = recording.unwrap();
-                    let ((), range) = window.capture_paint(|window| {
-                        let opacity = window.element_opacity();
+                    let opacity = window.element_opacity();
 
-                        // Hover and drag-over styles use the current frame's hit test, which isn't
-                        // known until prepaint finishes. Keep the opacity that actually produced the
-                        // output and schedule a correction if replay used a different opacity.
-                        if let Some(element) = element {
-                            window.with_view_refresh(|window| {
+                    // Hover and drag-over styles use the current frame's hit test, which isn't
+                    // known until prepaint finishes. Keep the opacity that actually produced the
+                    // output and schedule a correction if replay used a different opacity.
+                    if let Some(element) = element {
+                        let layout_start = window.text_system.layout_index();
+                        let accessed_entities = window.with_view_refresh(|window| {
+                            window.record_paint(recording.record, |window| {
                                 let ((), accessed_entities) =
                                     cx.detect_accessed_entities(|cx| element.paint(window, cx));
-                                recording.accessed_entities.extend(accessed_entities);
-                            });
-                            recording.cache_key.opacity = opacity;
-                        } else {
-                            let ViewPaint::Replaying(range) = recording.paint else {
-                                unreachable!("cached view must be prepainted before replay");
-                            };
-                            window.reuse_paint(range);
-                            if recording.cache_key.opacity.to_bits() != opacity.to_bits() {
-                                window.request_animation_frame();
-                            }
+                                accessed_entities
+                            })
+                        });
+                        recording.accessed_entities.extend(accessed_entities);
+                        recording.paint_layouts = (
+                            window.rendered_frame.records.generation(),
+                            layout_start..window.text_system.layout_index(),
+                        );
+                        recording.cache_key.opacity = opacity;
+                    } else {
+                        window.reuse_paint_record(recording.record, &mut recording.paint_layouts);
+                        if recording.cache_key.opacity.to_bits() != opacity.to_bits() {
+                            window.request_animation_frame();
                         }
-                    });
-                    recording.paint = ViewPaint::Recorded {
-                        frame: window.next_frame.generation,
-                        range,
-                    };
+                    }
                     ((), recording)
                 },
             );
         });
-    }
-
-    #[inline]
-    pub(super) fn capture_prepaint<R>(
-        &mut self,
-        prepaint: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Range<PrepaintStateIndex>) {
-        let start = self.prepaint_index();
-        let result = prepaint(self);
-        (result, start..self.prepaint_index())
-    }
-
-    #[inline]
-    pub(super) fn capture_paint<R>(
-        &mut self,
-        paint: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Range<PaintIndex>) {
-        let start = self.paint_index();
-        let result = paint(self);
-        (result, start..self.paint_index())
     }
 
     #[inline]

@@ -2309,7 +2309,7 @@ impl Interactivity {
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
                     window
-                        .next_frame
+                        .rendered_frame
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
