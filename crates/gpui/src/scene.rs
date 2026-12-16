@@ -80,7 +80,6 @@ struct Layer {
 pub struct Scene {
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
-    flat_layer_indices: Vec<usize>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
@@ -103,7 +102,6 @@ pub struct Scene {
 impl Scene {
     pub fn clear(&mut self) {
         self.layer_primitives.clear();
-        self.flat_layer_indices.clear();
         self.native_view_paint_order.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
@@ -338,16 +336,35 @@ impl Scene {
                     operations = rest;
                 }
                 PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.replay_animated_sprite(*sprite, *animation);
+                    self.insert_animated_sprite(*sprite, *animation);
                     operations = rest;
                 }
-                PaintOperation::StartLayer => match self.try_replay_flat_layer(operations) {
-                    Some(consumed) => operations = &operations[consumed..],
-                    None => {
+                PaintOperation::FlatLayer(header) => {
+                    let body_len = header.len as usize;
+                    if self.layer_stack.is_empty() {
+                        if body_len > 0 {
+                            let order = self.primitive_bounds.insert(
+                                header.bounds,
+                                header.max_kind,
+                                header.max_shared_kind,
+                            );
+                            for op in &rest[..body_len] {
+                                if let PaintOperation::Primitive(primitive) = op {
+                                    self.push_primitive(primitive, order);
+                                }
+                            }
+                        }
+                        // Skip the layer body and its matching trailing EndLayer.
+                        operations = &rest[body_len + 1..];
+                    } else {
                         self.push_layer();
                         operations = rest;
                     }
-                },
+                }
+                PaintOperation::StartLayer => {
+                    self.push_layer();
+                    operations = rest;
+                }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
                     operations = rest;
@@ -395,7 +412,7 @@ impl Scene {
         }
     }
 
-    fn replay_animated_sprite(
+    pub(crate) fn insert_animated_sprite(
         &mut self,
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
@@ -405,66 +422,6 @@ impl Scene {
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
-    }
-
-    /// Replays a non-nested top-level layer directly from `&[PaintOperation<C>]`
-    /// without copying primitives into `self.layer_primitives`.
-    fn try_replay_flat_layer<C>(&mut self, operations: &[PaintOperation<C>]) -> Option<usize> {
-        if !self.layer_stack.is_empty() {
-            return None;
-        }
-        let [PaintOperation::StartLayer, body @ ..] = operations else {
-            return None;
-        };
-        let mut bounds = Bounds::default();
-        let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::NativeView;
-        self.flat_layer_indices.clear();
-
-        let mut end = None;
-        for (ix, operation) in body.iter().enumerate() {
-            match operation {
-                PaintOperation::Primitive(primitive) => {
-                    let kind = primitive.kind();
-                    if kind == PrimitiveKind::NativeView {
-                        return None;
-                    }
-                    let clipped_bounds = primitive.clipped_bounds();
-                    if clipped_bounds.is_empty() {
-                        continue;
-                    }
-                    bounds = if self.flat_layer_indices.is_empty() {
-                        clipped_bounds
-                    } else {
-                        bounds.join(&clipped_bounds)
-                    };
-                    max_kind = max_kind.max(kind);
-                    max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
-                    self.flat_layer_indices.push(ix);
-                }
-                PaintOperation::EndLayer => {
-                    end = Some(ix);
-                    break;
-                }
-                PaintOperation::StartLayer
-                | PaintOperation::AnimatedSprite(_, _)
-                | PaintOperation::Child(_) => return None,
-            }
-        }
-        let end = end?;
-        if !self.flat_layer_indices.is_empty() {
-            let order = self
-                .primitive_bounds
-                .insert(bounds, max_kind, max_shared_kind);
-            let indices = std::mem::take(&mut self.flat_layer_indices);
-            for &ix in &indices {
-                if let PaintOperation::Primitive(primitive) = &body[ix] {
-                    self.push_primitive(primitive, order);
-                }
-            }
-            self.flat_layer_indices = indices;
-        }
-        Some(end + 2)
     }
 
     pub fn finish(&mut self) {
@@ -644,13 +601,74 @@ impl PrimitiveKind {
     }
 }
 
+/// Precomputed summary for a non-nested layer whose body holds only non-empty,
+/// non-native-view primitives, enabling single-pass replay without re-scanning bounds.
+#[derive(Clone, Copy)]
+pub(crate) struct FlatLayerHeader {
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    len: u32,
+}
+
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C = ()> {
     Primitive(Primitive),
     AnimatedSprite(MonochromeSprite, SpriteAnimation),
     StartLayer,
+    FlatLayer(FlatLayerHeader),
     EndLayer,
     Child(C),
+}
+
+/// If `operations[start_ix]` opens a non-nested layer containing only non-empty,
+/// non-native-view primitives up to the end of `operations` (just before `EndLayer`),
+/// replaces `StartLayer` with [`PaintOperation::FlatLayer`] carrying the precomputed
+/// bounds and kind summary.
+pub(crate) fn collapse_flat_layer<C>(operations: &mut [PaintOperation<C>], start_ix: usize) {
+    let Some(body) = operations.get(start_ix + 1..) else {
+        return;
+    };
+    let Ok(len) = u32::try_from(body.len()) else {
+        return;
+    };
+    let mut bounds = Bounds::default();
+    let mut max_kind = PrimitiveKind::Shadow;
+    let mut max_shared_kind = PrimitiveKind::NativeView;
+    let mut has_any = false;
+    for operation in body {
+        match operation {
+            PaintOperation::Primitive(primitive) => {
+                let kind = primitive.kind();
+                if kind == PrimitiveKind::NativeView {
+                    return;
+                }
+                let clipped_bounds = primitive.clipped_bounds();
+                if clipped_bounds.is_empty() {
+                    return;
+                }
+                bounds = if has_any {
+                    bounds.join(&clipped_bounds)
+                } else {
+                    has_any = true;
+                    clipped_bounds
+                };
+                max_kind = max_kind.max(kind);
+                max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
+            }
+            PaintOperation::StartLayer
+            | PaintOperation::FlatLayer(_)
+            | PaintOperation::EndLayer
+            | PaintOperation::AnimatedSprite(_, _)
+            | PaintOperation::Child(_) => return,
+        }
+    }
+    operations[start_ix] = PaintOperation::FlatLayer(FlatLayerHeader {
+        bounds,
+        max_kind,
+        max_shared_kind,
+        len,
+    });
 }
 
 /// Recorded paint operations for benchmarking [`Scene::replay_recorded_operations`].
@@ -659,24 +677,32 @@ pub(crate) enum PaintOperation<C = ()> {
 #[derive(Default)]
 pub struct RecordedOperations {
     operations: Vec<PaintOperation<()>>,
+    layer_starts: SmallVec<[usize; 4]>,
 }
 
 #[cfg(feature = "bench-support")]
 impl RecordedOperations {
     /// Records a layer start.
     pub fn push_layer(&mut self) {
+        self.layer_starts.push(self.operations.len());
         self.operations.push(PaintOperation::StartLayer);
     }
 
     /// Records a layer end.
     pub fn pop_layer(&mut self) {
+        if let Some(start_ix) = self.layer_starts.pop() {
+            collapse_flat_layer(&mut self.operations, start_ix);
+        }
         self.operations.push(PaintOperation::EndLayer);
     }
 
     /// Records a primitive.
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.operations
-            .push(PaintOperation::Primitive(primitive.into()));
+        let primitive = primitive.into();
+        if primitive.clipped_bounds().is_empty() {
+            return;
+        }
+        self.operations.push(PaintOperation::Primitive(primitive));
     }
 }
 
@@ -1625,27 +1651,43 @@ mod tests {
         direct.insert_primitive(quad(0.));
         direct.pop_layer();
 
-        let operations: Vec<PaintOperation<()>> = vec![
-            PaintOperation::Primitive(quad(0.).into()),
-            PaintOperation::StartLayer,
-            PaintOperation::Primitive(underline(0.).into()),
-            PaintOperation::Primitive(underline(5.).into()),
-            PaintOperation::EndLayer,
-            PaintOperation::StartLayer,
-            PaintOperation::EndLayer,
-            PaintOperation::StartLayer,
-            PaintOperation::Primitive(underline(0.).into()),
-            PaintOperation::StartLayer,
-            PaintOperation::Primitive(quad(5.).into()),
-            PaintOperation::EndLayer,
-            PaintOperation::Primitive(underline(5.).into()),
-            PaintOperation::EndLayer,
-            PaintOperation::StartLayer,
-            PaintOperation::Primitive(quad(0.).into()),
-            PaintOperation::Primitive(native_view.into()),
-            PaintOperation::Primitive(quad(0.).into()),
-            PaintOperation::EndLayer,
-        ];
+        let mut operations: Vec<PaintOperation<()>> = Vec::new();
+        let mut layer_starts = Vec::new();
+        let push_layer = |ops: &mut Vec<PaintOperation<()>>, starts: &mut Vec<usize>| {
+            starts.push(ops.len());
+            ops.push(PaintOperation::StartLayer);
+        };
+        let pop_layer = |ops: &mut Vec<PaintOperation<()>>, starts: &mut Vec<usize>| {
+            if let Some(start) = starts.pop() {
+                collapse_flat_layer(ops, start);
+            }
+            ops.push(PaintOperation::EndLayer);
+        };
+
+        operations.push(PaintOperation::Primitive(quad(0.).into()));
+        // Flat layer (collapsed into FlatLayer header).
+        push_layer(&mut operations, &mut layer_starts);
+        operations.push(PaintOperation::Primitive(underline(0.).into()));
+        operations.push(PaintOperation::Primitive(underline(5.).into()));
+        pop_layer(&mut operations, &mut layer_starts);
+        assert!(matches!(operations[1], PaintOperation::FlatLayer(_)));
+        // Empty layer (collapsed into empty FlatLayer header).
+        push_layer(&mut operations, &mut layer_starts);
+        pop_layer(&mut operations, &mut layer_starts);
+        // Nested layer (stays StartLayer).
+        push_layer(&mut operations, &mut layer_starts);
+        operations.push(PaintOperation::Primitive(underline(0.).into()));
+        push_layer(&mut operations, &mut layer_starts);
+        operations.push(PaintOperation::Primitive(quad(5.).into()));
+        pop_layer(&mut operations, &mut layer_starts);
+        operations.push(PaintOperation::Primitive(underline(5.).into()));
+        pop_layer(&mut operations, &mut layer_starts);
+        // Layer with a native view (stays StartLayer).
+        push_layer(&mut operations, &mut layer_starts);
+        operations.push(PaintOperation::Primitive(quad(0.).into()));
+        operations.push(PaintOperation::Primitive(native_view.into()));
+        operations.push(PaintOperation::Primitive(quad(0.).into()));
+        pop_layer(&mut operations, &mut layer_starts);
 
         let expected = batch_labels(&mut direct);
 

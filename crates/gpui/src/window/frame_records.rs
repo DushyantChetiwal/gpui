@@ -19,7 +19,7 @@ use crate::{
     GlobalElementId, MonochromeSprite, NativeViewId, Scene, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{PaintOperation, Primitive, SpriteAnimation},
+    scene::{PaintOperation, Primitive, SpriteAnimation, collapse_flat_layer},
 };
 use gpui_util::collections::FxHashSet;
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -109,12 +109,18 @@ pub(crate) struct FrameRecordsCheckpoint {
     reused_in_tx: usize,
 }
 
+/// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
+const MAX_RECORD_POOL: usize = 2048;
+
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
     records: SlotMap<FrameRecordId, FrameRecord>,
+    root_pool: Option<FrameRecord>,
+    record_pool: Vec<FrameRecord>,
     root: FrameRecordId,
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
+    layer_starts: SmallVec<[(FrameRecordId, usize); 4]>,
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
@@ -131,12 +137,12 @@ pub(crate) struct FrameRecords {
         SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, Option<PlatformInputHandler>); 1]>>,
     cursor_styles: SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, CursorStyleRequest); 1]>>,
     tab_stops: SparseSecondaryMap<FrameRecordId, Vec<(u32, TabStopOperation)>>,
-    painted_images: SparseSecondaryMap<FrameRecordId, Vec<ImageTileKey>>,
+    painted_images: SparseSecondaryMap<FrameRecordId, SmallVec<[ImageTileKey; 2]>>,
     window_control_hitboxes:
         SparseSecondaryMap<FrameRecordId, SmallVec<[(WindowControlArea, HitboxId); 1]>>,
     native_view_hitboxes:
         SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
-    layout_scopes: SparseSecondaryMap<FrameRecordId, Vec<PathHash>>,
+    layout_scopes: SparseSecondaryMap<FrameRecordId, SmallVec<[PathHash; 2]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseSecondaryMap<FrameRecordId, Vec<(String, Bounds<Pixels>)>>,
 }
@@ -147,9 +153,12 @@ impl Default for FrameRecords {
         let root = records.insert(FrameRecord::default());
         Self {
             records,
+            root_pool: None,
+            record_pool: Vec::new(),
             root,
             current: root,
             open: SmallVec::new(),
+            layer_starts: SmallVec::new(),
             frame_generation: 0,
             tx_depth: 0,
             allocated_in_tx: Vec::new(),
@@ -173,6 +182,11 @@ impl Default for FrameRecords {
 impl FrameRecords {
     pub(crate) fn root(&self) -> FrameRecordId {
         self.root
+    }
+
+    #[inline]
+    pub(crate) fn is_at_root(&self) -> bool {
+        self.current == self.root
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -205,14 +219,15 @@ impl FrameRecords {
     pub(crate) fn begin_frame(&mut self) -> FrameRecordId {
         let prev_root = self.root;
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
-        let new_root = self.records.insert(FrameRecord {
-            created_frame: self.frame_generation,
-            last_used_frame: self.frame_generation,
-            ..Default::default()
-        });
+        let mut root_record = self.root_pool.take().unwrap_or_default();
+        root_record.created_frame = self.frame_generation;
+        root_record.last_used_frame = self.frame_generation;
+        root_record.flags = RecordFlags::default();
+        let new_root = self.records.insert(root_record);
         self.root = new_root;
         self.current = new_root;
         self.open.clear();
+        self.layer_starts.clear();
         self.tx_depth = 0;
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
@@ -225,23 +240,43 @@ impl FrameRecords {
         if prev_root == self.root {
             return;
         }
-        self.sweep_unused(prev_root, freed);
+        self.sweep_unused(prev_root, true, freed);
     }
 
-    fn sweep_unused(&mut self, id: FrameRecordId, freed: &mut FreedRecords) {
+    fn sweep_unused(&mut self, id: FrameRecordId, is_root: bool, freed: &mut FreedRecords) {
         let Some(record) = self.records.get(id) else {
             return;
         };
         if record.last_used_frame == self.frame_generation {
             return;
         }
-        self.remove_record_recursive(id, true, freed);
+        self.remove_record_recursive(id, true, is_root, freed);
+    }
+
+    fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
+        if !is_root && self.record_pool.len() >= MAX_RECORD_POOL {
+            return;
+        }
+        record.hitboxes.clear();
+        record.mouse_listeners.clear();
+        record.paint_operations.clear();
+        record.dispatch_nodes.clear();
+        record.element_states.clear();
+        record.prepaint_children.clear();
+        record.paint_children.clear();
+        record.flags = RecordFlags::default();
+        if is_root {
+            self.root_pool = Some(record);
+        } else {
+            self.record_pool.push(record);
+        }
     }
 
     fn remove_record_recursive(
         &mut self,
         id: FrameRecordId,
         keep_current_gen: bool,
+        is_root: bool,
         freed: &mut FreedRecords,
     ) {
         let Some(mut record) = self.records.remove(id) else {
@@ -249,8 +284,8 @@ impl FrameRecords {
         };
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
-        if let Some(mut scopes) = self.layout_scopes.remove(id) {
-            freed.layout_scopes.append(&mut scopes);
+        if let Some(scopes) = self.layout_scopes.remove(id) {
+            freed.layout_scopes.extend(scopes);
         }
         if let Some(mut draws) = self.deferred_draws.remove(id) {
             freed
@@ -267,21 +302,27 @@ impl FrameRecords {
         #[cfg(any(test, feature = "test-support"))]
         self.debug_bounds.remove(id);
 
-        for child in record.prepaint_children {
+        let children: SmallVec<[FrameRecordId; 8]> = record
+            .prepaint_children
+            .drain(..)
+            .map(|child| child.record)
+            .collect();
+        for child_id in children {
             if keep_current_gen {
-                self.sweep_unused(child.record, freed);
+                self.sweep_unused(child_id, false, freed);
             } else {
-                self.remove_record_recursive(child.record, false, freed);
+                self.remove_record_recursive(child_id, false, false, freed);
             }
         }
+        self.recycle(record, is_root);
     }
 
     fn allocate(&mut self) -> FrameRecordId {
-        let id = self.records.insert(FrameRecord {
-            created_frame: self.frame_generation,
-            last_used_frame: self.frame_generation,
-            ..Default::default()
-        });
+        let mut record = self.record_pool.pop().unwrap_or_default();
+        record.created_frame = self.frame_generation;
+        record.last_used_frame = self.frame_generation;
+        record.flags = RecordFlags::default();
+        let id = self.records.insert(record);
         if self.tx_depth > 0 {
             self.allocated_in_tx.push(id);
         }
@@ -372,13 +413,18 @@ impl FrameRecords {
     }
 
     fn attach_paint_child(&mut self, id: FrameRecordId) {
+        let is_root = self.is_at_root();
         let parent = self.current();
         let mouse_listener_offset = parent.mouse_listeners.len() as u32;
         parent.paint_children.push(PaintChild {
             record: id,
             mouse_listener_offset,
         });
-        parent.paint_operations.push(PaintOperation::Child(id));
+        // Root streams directly into Scene, so only non-root cached records buffer
+        // `PaintOperation::Child` markers for later replay.
+        if !is_root {
+            parent.paint_operations.push(PaintOperation::Child(id));
+        }
     }
 
     // --- Recording helpers for sparse rare lanes ---
@@ -459,13 +505,22 @@ impl FrameRecords {
     }
 
     pub(crate) fn push_layer(&mut self) {
-        self.current()
-            .paint_operations
-            .push(PaintOperation::StartLayer);
+        let current = self.current;
+        let ops = &mut self.records[current].paint_operations;
+        let start_ix = ops.len();
+        ops.push(PaintOperation::StartLayer);
+        self.layer_starts.push((current, start_ix));
     }
 
     pub(crate) fn pop_layer(&mut self) {
-        self.current()
+        let current = self.current;
+        if let Some((record_id, start_ix)) = self.layer_starts.pop() {
+            debug_assert_eq!(record_id, current);
+            if record_id == current {
+                collapse_flat_layer(&mut self.records[current].paint_operations, start_ix);
+            }
+        }
+        self.records[current]
             .paint_operations
             .push(PaintOperation::EndLayer);
     }
@@ -578,7 +633,7 @@ impl FrameRecords {
             .drain(checkpoint.allocated_in_tx..)
             .collect();
         for new_id in newly_allocated {
-            self.remove_record_recursive(new_id, false, &mut freed);
+            self.remove_record_recursive(new_id, false, false, &mut freed);
         }
 
         if self.tx_depth == 0 {
@@ -590,13 +645,8 @@ impl FrameRecords {
 
     // --- Flattening & tree queries ---
 
-    /// Fills `scene` with everything painted under `self.root`, in exact paint order.
-    pub(crate) fn flatten(&self, scene: &mut Scene) {
-        scene.clear();
-        self.flatten_record(self.root, scene);
-    }
-
-    fn flatten_record(&self, id: FrameRecordId, scene: &mut Scene) {
+    /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`.
+    pub(crate) fn flatten_record(&self, id: FrameRecordId, scene: &mut Scene) {
         let Some(record) = self.records.get(id) else {
             return;
         };

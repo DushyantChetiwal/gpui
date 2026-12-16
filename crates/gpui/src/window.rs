@@ -900,6 +900,46 @@ impl PrepaintCheckpoint {
 }
 
 impl Frame {
+    #[inline]
+    pub(crate) fn push_layer(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.push_layer();
+        } else {
+            self.records.push_layer();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_layer(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.pop_layer();
+        } else {
+            self.records.pop_layer();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
+        if self.records.is_at_root() {
+            self.scene.insert_primitive(primitive);
+        } else {
+            self.records.insert_primitive(primitive);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_animated_sprite(
+        &mut self,
+        sprite: MonochromeSprite,
+        animation: SpriteAnimation,
+    ) {
+        if self.records.is_at_root() {
+            self.scene.insert_animated_sprite(sprite, animation);
+        } else {
+            self.records.insert_animated_sprite(sprite, animation);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.records.push_debug_bounds(selector, bounds);
@@ -3526,7 +3566,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
         if exclusions.is_empty() {
-            self.rendered_frame.records.insert_primitive(underline);
+            self.rendered_frame.insert_primitive(underline);
             return;
         }
 
@@ -3544,13 +3584,13 @@ impl Window {
             })
             .collect::<SmallVec<[_; 4]>>();
         if exclusions.is_empty() {
-            self.rendered_frame.records.insert_primitive(underline);
+            self.rendered_frame.insert_primitive(underline);
             return;
         }
         exclusions.sort_unstable_by_key(|span| span.start);
 
         let mut paint_span = |start, end| {
-            self.rendered_frame.records.insert_primitive(Underline {
+            self.rendered_frame.insert_primitive(Underline {
                 content_mask: ContentMask {
                     bounds: Bounds::from_corners(
                         point(start, bounds.top()),
@@ -3887,9 +3927,6 @@ impl Window {
         self.text_system().finish_frame();
 
         if !cx.mode.skip_drawing() {
-            self.rendered_frame
-                .records
-                .flatten(&mut self.rendered_frame.scene);
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -4151,6 +4188,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
+        self.rendered_frame.scene.clear();
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4488,6 +4526,11 @@ impl Window {
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
         self.rendered_frame.records.end_paint();
+        if self.rendered_frame.records.is_at_root() {
+            self.rendered_frame
+                .records
+                .flatten_record(id, &mut self.rendered_frame.scene);
+        }
         result
     }
 
@@ -4529,6 +4572,11 @@ impl Window {
         layouts: &mut (u64, Range<LineLayoutIndex>),
     ) {
         self.rendered_frame.records.reuse_paint(id);
+        if self.rendered_frame.records.is_at_root() {
+            self.rendered_frame
+                .records
+                .flatten_record(id, &mut self.rendered_frame.scene);
+        }
         self.reuse_line_layouts(layouts);
     }
 
@@ -4990,9 +5038,9 @@ impl Window {
     pub fn paint_layer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.invalidator.debug_assert_paint();
 
-        self.rendered_frame.records.push_layer();
+        self.rendered_frame.push_layer();
         let result = f(self);
-        self.rendered_frame.records.pop_layer();
+        self.rendered_frame.pop_layer();
         result
     }
 
@@ -5022,7 +5070,7 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
-            self.rendered_frame.records.insert_primitive(Shadow {
+            self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
                 // Leave room for the tail of the blur.
@@ -5068,7 +5116,7 @@ impl Window {
                 bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
                 bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
             };
-            self.rendered_frame.records.insert_primitive(Shadow {
+            self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: element_bounds,
@@ -5168,7 +5216,7 @@ impl Window {
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
         if has_background && is_rectangle {
-            self.rendered_frame.records.insert_primitive(quad);
+            self.rendered_frame.insert_primitive(quad);
             return;
         }
 
@@ -5199,12 +5247,12 @@ impl Window {
         };
 
         if inner_bounds.is_empty() {
-            self.rendered_frame.records.insert_primitive(strip_quad);
+            self.rendered_frame.insert_primitive(strip_quad);
             return;
         }
 
         if has_background {
-            self.rendered_frame.records.insert_primitive(Quad {
+            self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
                 },
@@ -5238,7 +5286,7 @@ impl Window {
         ];
 
         for strip in strips {
-            self.rendered_frame.records.insert_primitive(Quad {
+            self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&strip),
                 },
@@ -5257,14 +5305,12 @@ impl Window {
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.rendered_frame
-            .records
-            .insert_primitive(PaintedPath::new(
-                path,
-                scale_factor,
-                content_mask,
-                color.opacity(opacity),
-            ));
+        self.rendered_frame.insert_primitive(PaintedPath::new(
+            path,
+            scale_factor,
+            content_mask,
+            color.opacity(opacity),
+        ));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -5278,7 +5324,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
-        self.rendered_frame.records.insert_primitive(underline);
+        self.rendered_frame.insert_primitive(underline);
     }
 
     /// Paint a strikethrough into the scene for the next frame at the current z-index.
@@ -5300,7 +5346,7 @@ impl Window {
         };
         let opacity = self.element_opacity();
 
-        self.rendered_frame.records.insert_primitive(Underline {
+        self.rendered_frame.insert_primitive(Underline {
             order: 0,
             wave_thickness: self.wave_thickness(style.thickness),
             bounds,
@@ -5418,29 +5464,25 @@ impl Window {
             &self.sprite_atlas,
         )? {
             if state.subpixel_rendering {
-                self.rendered_frame
-                    .records
-                    .insert_primitive(SubpixelSprite {
-                        order: 0,
-                        pad: 0,
-                        bounds,
-                        content_mask: state.content_mask,
-                        color: state.color,
-                        tile,
-                        transformation: TransformationMatrix::unit(),
-                    });
+                self.rendered_frame.insert_primitive(SubpixelSprite {
+                    order: 0,
+                    pad: 0,
+                    bounds,
+                    content_mask: state.content_mask,
+                    color: state.color,
+                    tile,
+                    transformation: TransformationMatrix::unit(),
+                });
             } else {
-                self.rendered_frame
-                    .records
-                    .insert_primitive(MonochromeSprite {
-                        order: 0,
-                        animation: SpriteAnimationId::NONE,
-                        bounds,
-                        content_mask: state.content_mask,
-                        color: state.color,
-                        tile,
-                        transformation: TransformationMatrix::unit(),
-                    });
+                self.rendered_frame.insert_primitive(MonochromeSprite {
+                    order: 0,
+                    animation: SpriteAnimationId::NONE,
+                    bounds,
+                    content_mask: state.content_mask,
+                    color: state.color,
+                    tile,
+                    transformation: TransformationMatrix::unit(),
+                });
             }
         }
         Ok(())
@@ -5496,18 +5538,16 @@ impl Window {
             &self.text_system,
             &self.sprite_atlas,
         )? {
-            self.rendered_frame
-                .records
-                .insert_primitive(PolychromeSprite {
-                    order: 0,
-                    pad: 0,
-                    grayscale: false.into(),
-                    bounds,
-                    corner_radii: Default::default(),
-                    content_mask: state.content_mask,
-                    tile,
-                    opacity: self.element_opacity,
-                });
+            self.rendered_frame.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                grayscale: false.into(),
+                bounds,
+                corner_radii: Default::default(),
+                content_mask: state.content_mask,
+                tile,
+                opacity: self.element_opacity,
+            });
         }
         Ok(())
     }
@@ -5595,9 +5635,8 @@ impl Window {
         match animation {
             Some(animation) => self
                 .rendered_frame
-                .records
                 .insert_animated_sprite(sprite, animation),
-            None => self.rendered_frame.records.insert_primitive(sprite),
+            None => self.rendered_frame.insert_primitive(sprite),
         }
 
         Ok(())
@@ -5707,18 +5746,16 @@ impl Window {
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
 
-        self.rendered_frame
-            .records
-            .insert_primitive(PolychromeSprite {
-                order: 0,
-                pad: 0,
-                grayscale: grayscale.into(),
-                bounds: visible_bounds_snapped,
-                content_mask,
-                corner_radii,
-                tile: sub_tile,
-                opacity,
-            });
+        self.rendered_frame.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: grayscale.into(),
+            bounds: visible_bounds_snapped,
+            content_mask,
+            corner_radii,
+            tile: sub_tile,
+            opacity,
+        });
         Ok(())
     }
 
@@ -5737,7 +5774,7 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
-        self.rendered_frame.records.insert_primitive(PaintSurface {
+        self.rendered_frame.insert_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
@@ -8035,6 +8072,7 @@ impl Window {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
 
         self.invalidator.set_phase(DrawPhase::Paint);
+        self.rendered_frame.scene.clear();
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
         self.paint_deferred_draws(cx);
         self.rendered_frame
@@ -8045,9 +8083,6 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
-        self.rendered_frame
-            .records
-            .flatten(&mut self.rendered_frame.scene);
         self.rendered_frame.scene.finish();
         self.rendered_frame
             .records
@@ -8072,19 +8107,11 @@ impl Window {
 
     #[cfg(test)]
     pub(crate) fn clear_painted_scene(&mut self) {
-        self.rendered_frame
-            .records
-            .current()
-            .paint_operations
-            .clear();
         self.rendered_frame.scene.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn flatten_painted_scene(&mut self) -> &Scene {
-        self.rendered_frame
-            .records
-            .flatten(&mut self.rendered_frame.scene);
         &self.rendered_frame.scene
     }
 
