@@ -19,7 +19,7 @@ use crate::{
     MonochromeSprite, NativeViewId, Scene, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{PaintOperation, Primitive, SpriteAnimation, collapse_flat_layer},
+    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -137,7 +137,7 @@ pub(crate) struct FrameRecords {
     root: FrameRecordId,
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
-    layer_starts: SmallVec<[(FrameRecordId, usize); 4]>,
+    open_layers: SmallVec<[(FrameRecordId, OpenLayer); 4]>,
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
@@ -171,7 +171,7 @@ impl Default for FrameRecords {
             root,
             current: root,
             open: SmallVec::new(),
-            layer_starts: SmallVec::new(),
+            open_layers: SmallVec::new(),
             frame_generation: 0,
             tx_depth: 0,
             allocated_in_tx: Vec::new(),
@@ -244,7 +244,7 @@ impl FrameRecords {
         self.root = new_root;
         self.current = new_root;
         self.open.clear();
-        self.layer_starts.clear();
+        self.open_layers.clear();
         self.tx_depth = 0;
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
@@ -456,7 +456,8 @@ impl FrameRecords {
 
     fn attach_paint_child(&mut self, id: FrameRecordId) {
         let is_root = self.is_at_root();
-        let parent = self.current();
+        let current = self.current;
+        let parent = &mut self.records[current];
         let mouse_listener_offset = parent.mouse_listeners.len() as u32;
         parent.paint_children.push(PaintChild {
             record: id,
@@ -465,6 +466,11 @@ impl FrameRecords {
         // Root streams directly into Scene, so only non-root cached records buffer
         // `PaintOperation::Child` markers for later replay.
         if !is_root {
+            if let Some((record_id, layer)) = self.open_layers.last_mut()
+                && *record_id == current
+            {
+                layer.invalidate();
+            }
             parent.paint_operations.push(PaintOperation::Child(id));
         }
     }
@@ -543,18 +549,23 @@ impl FrameRecords {
 
     pub(crate) fn push_layer(&mut self) {
         let current = self.current;
+        if let Some((record_id, outer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            outer.invalidate();
+        }
         let ops = &mut self.records[current].paint_operations;
         let start_ix = ops.len();
         ops.push(PaintOperation::StartLayer);
-        self.layer_starts.push((current, start_ix));
+        self.open_layers.push((current, OpenLayer::new(start_ix)));
     }
 
     pub(crate) fn pop_layer(&mut self) {
         let current = self.current;
-        if let Some((record_id, start_ix)) = self.layer_starts.pop() {
+        if let Some((record_id, layer)) = self.open_layers.pop() {
             debug_assert_eq!(record_id, current);
             if record_id == current {
-                collapse_flat_layer(&mut self.records[current].paint_operations, start_ix);
+                layer.finish(&mut self.records[current].paint_operations);
             }
         }
         self.records[current]
@@ -564,10 +575,17 @@ impl FrameRecords {
 
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let primitive = primitive.into();
-        if primitive.clipped_bounds().is_empty() {
+        let clipped_bounds = primitive.clipped_bounds();
+        if clipped_bounds.is_empty() {
             return;
         }
-        self.current()
+        let current = self.current;
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.record_primitive(&primitive, clipped_bounds);
+        }
+        self.records[current]
             .paint_operations
             .push(PaintOperation::Primitive(primitive));
     }
@@ -577,7 +595,13 @@ impl FrameRecords {
         sprite: MonochromeSprite,
         animation: SpriteAnimation,
     ) {
-        self.current()
+        let current = self.current;
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.invalidate();
+        }
+        self.records[current]
             .paint_operations
             .push(PaintOperation::AnimatedSprite(sprite, animation));
     }
