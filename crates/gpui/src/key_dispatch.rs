@@ -131,14 +131,14 @@ pub(crate) struct DispatchSnapshot {
 }
 
 impl DispatchTree {
-    /// Snapshots every live dispatch node in exact `order` (provided by
-    /// `FrameRecords::dispatch_nodes_in_order`) so cross-window oracle comparisons
-    /// don't depend on free-list slot numbering, while verifying that no live node
-    /// is leaked outside `order`.
+    /// Snapshots every live dispatch node in canonical pre-order DFS order built from
+    /// `live_nodes` (from `FrameRecords::live_dispatch_nodes`, which preserves sibling
+    /// prepaint order within each parent) so cross-window oracle comparisons don't depend
+    /// on free-list slot numbering, while verifying that no live node is leaked or orphaned.
     #[cfg(test)]
-    pub(crate) fn snapshot_in_order(
+    pub(crate) fn snapshot_live_nodes(
         &self,
-        order: &[DispatchNodeId],
+        live_nodes: &[DispatchNodeId],
     ) -> (Vec<DispatchSnapshot>, FxHashMap<DispatchNodeId, usize>) {
         let mut is_free = vec![false; self.nodes.len()];
         for &ix in &self.free_nodes {
@@ -156,29 +156,71 @@ impl DispatchTree {
 
         let live_count = is_free.iter().filter(|&&free| !free).count();
         assert_eq!(
+            live_nodes.len(),
+            live_count,
+            "live dispatch node count mismatch (records={} vs live={live_count})",
+            live_nodes.len()
+        );
+        if live_count == 0 {
+            return (Vec::new(), FxHashMap::default());
+        }
+
+        let mut seen = vec![false; self.nodes.len()];
+        let mut roots = Vec::new();
+        let mut children: Vec<SmallVec<[DispatchNodeId; 4]>> =
+            vec![SmallVec::new(); self.nodes.len()];
+        for &node_id in live_nodes {
+            assert!(
+                !is_free[node_id.0],
+                "record dispatch node {} is freed",
+                node_id.0
+            );
+            assert!(
+                !seen[node_id.0],
+                "duplicate dispatch node {} across records",
+                node_id.0
+            );
+            seen[node_id.0] = true;
+            if let Some(parent) = self.nodes[node_id.0].parent {
+                assert!(
+                    !is_free[parent.0],
+                    "live dispatch node {} has freed parent {}",
+                    node_id.0, parent.0
+                );
+                children[parent.0].push(node_id);
+            } else {
+                roots.push(node_id);
+            }
+        }
+        assert_eq!(
+            roots.first().copied(),
+            self.root_node,
+            "first root dispatch node mismatch"
+        );
+
+        let mut order = Vec::with_capacity(live_count);
+        let mut stack: Vec<DispatchNodeId> = roots.into_iter().rev().collect();
+        while let Some(node_id) = stack.pop() {
+            order.push(node_id);
+            for &child in children[node_id.0].iter().rev() {
+                stack.push(child);
+            }
+        }
+        assert_eq!(
             order.len(),
             live_count,
-            "live dispatch node count mismatch (order={} vs live={live_count})",
+            "orphaned or cyclic dispatch nodes (reachable={} vs live={live_count})",
             order.len()
         );
 
         let mut indices = FxHashMap::default();
         indices.reserve(live_count);
         for (canonical_ix, &node_id) in order.iter().enumerate() {
-            assert!(
-                !is_free[node_id.0],
-                "ordered dispatch node {} is freed",
-                node_id.0
-            );
-            assert!(
-                indices.insert(node_id, canonical_ix).is_none(),
-                "duplicate dispatch node {} in frame order",
-                node_id.0
-            );
+            indices.insert(node_id, canonical_ix);
         }
 
         let mut snapshots = Vec::with_capacity(live_count);
-        for &node_id in order {
+        for &node_id in &order {
             let node = &self.nodes[node_id.0];
             if let Some(id) = node.focus_id {
                 assert!(

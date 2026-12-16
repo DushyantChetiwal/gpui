@@ -90,8 +90,8 @@ use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
-    DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords, FrameRecordsCheckpoint,
-    FreedRecords,
+    CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
+    FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -803,7 +803,7 @@ pub(crate) struct DeferredDraw {
 
 pub(crate) struct ElementStateSlot {
     pub(crate) key: (GlobalElementId, TypeId),
-    value: Option<ElementStateBox>,
+    value: CheckoutSlot<ElementStateBox>,
     last_used_frame: u64,
     owner: FrameRecordId,
 }
@@ -1018,8 +1018,8 @@ impl Frame {
             .enumerate()
             .map(|(ix, hitbox)| (hitbox.id, ix))
             .collect();
-        let dispatch_order = self.records.dispatch_nodes_in_order();
-        let (dispatch, dispatch_indices) = self.dispatch_tree.snapshot_in_order(&dispatch_order);
+        let live_dispatch = self.records.live_dispatch_nodes();
+        let (dispatch, dispatch_indices) = self.dispatch_tree.snapshot_live_nodes(&live_dispatch);
         let focus_index = |id| {
             self.dispatch_tree
                 .focusable_node_id(id)
@@ -6248,13 +6248,13 @@ impl Window {
             .records
             .current()
             .mouse_listeners
-            .push(Some(Box::new(
+            .push(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx)
                     }
                 },
-            )));
+            ));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -6776,7 +6776,7 @@ impl Window {
         for (child_id, offset) in children {
             let end = offset.min(listeners.len());
             for listener in &mut listeners[start..end] {
-                listener.as_mut().unwrap()(event, DispatchPhase::Capture, self, cx);
+                listener(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     self.rendered_frame
                         .records
@@ -6794,7 +6794,7 @@ impl Window {
             }
         }
         for listener in &mut listeners[start..] {
-            listener.as_mut().unwrap()(event, DispatchPhase::Capture, self, cx);
+            listener(event, DispatchPhase::Capture, self, cx);
             if !cx.is_propagating() {
                 break;
             }
@@ -6819,7 +6819,7 @@ impl Window {
         for (child_id, offset) in children.into_iter().rev() {
             let start = offset.min(end);
             for listener in listeners[start..end].iter_mut().rev() {
-                listener.as_mut().unwrap()(event, DispatchPhase::Bubble, self, cx);
+                listener(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     self.rendered_frame
                         .records
@@ -6837,7 +6837,7 @@ impl Window {
             }
         }
         for listener in listeners[..end].iter_mut().rev() {
-            listener.as_mut().unwrap()(event, DispatchPhase::Bubble, self, cx);
+            listener(event, DispatchPhase::Bubble, self, cx);
             if !cx.is_propagating() {
                 break;
             }
@@ -8066,7 +8066,7 @@ impl Window {
             let prev_owner = slot.owner;
             slot.last_used_frame = current_gen;
             slot.owner = current_record;
-            let state = slot.value.take();
+            let state = slot.value.checkout();
             if prev_gen != current_gen || prev_owner != current_record {
                 self.rendered_frame.records.push_element_state(id, prev_gen);
             }
@@ -8083,7 +8083,7 @@ impl Window {
         match handle {
             ElementStateHandle::Existing(id) => {
                 if let Some(slot) = self.rendered_frame.element_states.get_mut(id) {
-                    slot.value = Some(state);
+                    slot.value.set(state);
                 }
             }
             ElementStateHandle::New((global_id, state_type)) => {
@@ -8100,14 +8100,14 @@ impl Window {
                     })
                 {
                     let slot = &mut self.rendered_frame.element_states[id];
-                    slot.value = Some(state);
+                    slot.value.set(state);
                     slot.last_used_frame = current_gen;
                     slot.owner = current_record;
                     return;
                 }
                 let id = self.rendered_frame.element_states.insert(ElementStateSlot {
                     key: (global_id.clone(), state_type),
-                    value: Some(state),
+                    value: CheckoutSlot::Present(state),
                     last_used_frame: current_gen,
                     owner: current_record,
                 });

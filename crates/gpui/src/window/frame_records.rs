@@ -57,14 +57,46 @@ impl RecordFlags {
     }
 }
 
+/// A value stored in a frame slot that can be temporarily moved out while a callback
+/// or platform handler runs with mutable access to [`super::Window`].
+pub(crate) enum CheckoutSlot<T> {
+    Present(T),
+    CheckedOut,
+}
+
+impl<T> CheckoutSlot<T> {
+    #[inline]
+    pub(crate) fn is_present(&self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+
+    #[inline]
+    pub(crate) fn checkout(&mut self) -> Option<T> {
+        match mem::replace(self, Self::CheckedOut) {
+            Self::Present(value) => Some(value),
+            Self::CheckedOut => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn restore(&mut self, value: T) {
+        if matches!(self, Self::CheckedOut) {
+            *self = Self::Present(value);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, value: T) {
+        *self = Self::Present(value);
+    }
+}
+
 /// A child record nested during prepaint, storing only its insertion offset into
 /// the parent's dense `hitboxes` lane.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PrepaintChild {
     pub(crate) record: FrameRecordId,
     pub(crate) hitbox_offset: u32,
-    #[cfg(test)]
-    pub(crate) dispatch_node_offset: u32,
 }
 
 /// A child record nested during paint, storing only its insertion offset into
@@ -99,7 +131,7 @@ impl FreedRecords {
 #[derive(Default)]
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<Hitbox>,
-    pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
@@ -148,9 +180,9 @@ pub(crate) struct FrameRecords {
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
     // Items that must interleave with children store `after_child` = parent's child count
     // at insertion time.
-    tooltip_requests: SparseMap<SmallVec<[(u32, Option<TooltipRequest>); 1]>>,
+    tooltip_requests: SparseMap<SmallVec<[(u32, TooltipRequest); 1]>>,
     deferred_draws: SparseMap<SmallVec<[(u32, DeferredDrawId); 1]>>,
-    input_handlers: SparseMap<SmallVec<[(u32, Option<PlatformInputHandler>); 1]>>,
+    input_handlers: SparseMap<SmallVec<[(u32, CheckoutSlot<PlatformInputHandler>); 1]>>,
     cursor_styles: SparseMap<SmallVec<[(u32, CursorStyleRequest); 1]>>,
     tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
@@ -258,17 +290,17 @@ impl FrameRecords {
         if prev_root == self.root {
             return;
         }
-        self.sweep_unused(prev_root, true, freed);
-    }
-
-    fn sweep_unused(&mut self, id: FrameRecordId, is_root: bool, freed: &mut FreedRecords) {
-        let Some(record) = self.records.get(id) else {
-            return;
-        };
-        if record.last_used_frame == self.frame_generation {
-            return;
+        let mut stack: SmallVec<[(FrameRecordId, bool); 16]> = SmallVec::new();
+        stack.push((prev_root, true));
+        while let Some((id, is_root)) = stack.pop() {
+            let Some(record) = self.records.get(id) else {
+                continue;
+            };
+            if record.last_used_frame == self.frame_generation {
+                continue;
+            }
+            self.remove_record_single(id, is_root, freed, Some(&mut stack));
         }
-        self.remove_record_recursive(id, true, is_root, freed);
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
@@ -291,12 +323,12 @@ impl FrameRecords {
         }
     }
 
-    fn remove_record_recursive(
+    fn remove_record_single(
         &mut self,
         id: FrameRecordId,
-        keep_current_gen: bool,
         is_root: bool,
         freed: &mut FreedRecords,
+        pending_children: Option<&mut SmallVec<[(FrameRecordId, bool); 16]>>,
     ) {
         let Some(mut record) = self.records.remove(id) else {
             return;
@@ -337,17 +369,13 @@ impl FrameRecords {
             self.debug_bounds.remove(id);
         }
 
-        let children: SmallVec<[FrameRecordId; 8]> = record
-            .prepaint_children
-            .drain(..)
-            .map(|child| child.record)
-            .collect();
-        for child_id in children {
-            if keep_current_gen {
-                self.sweep_unused(child_id, false, freed);
-            } else {
-                self.remove_record_recursive(child_id, false, false, freed);
-            }
+        if let Some(stack) = pending_children {
+            stack.extend(
+                record
+                    .prepaint_children
+                    .drain(..)
+                    .map(|child| (child.record, false)),
+            );
         }
         self.recycle(record, is_root);
     }
@@ -422,13 +450,9 @@ impl FrameRecords {
     pub(crate) fn attach_prepaint_child(&mut self, id: FrameRecordId) {
         let parent = self.current();
         let hitbox_offset = parent.hitboxes.len() as u32;
-        #[cfg(test)]
-        let dispatch_node_offset = parent.dispatch_nodes.len() as u32;
         parent.prepaint_children.push(PrepaintChild {
             record: id,
             hitbox_offset,
-            #[cfg(test)]
-            dispatch_node_offset,
         });
     }
 
@@ -486,7 +510,7 @@ impl FrameRecords {
 
     pub(crate) fn push_tooltip_request(&mut self, request: TooltipRequest) {
         let after = self.records[self.current].prepaint_children.len() as u32;
-        Self::sparse_entry(&mut self.tooltip_requests, self.current).push((after, Some(request)));
+        Self::sparse_entry(&mut self.tooltip_requests, self.current).push((after, request));
     }
 
     pub(crate) fn push_deferred_draw(&mut self, draw_id: DeferredDrawId) {
@@ -506,7 +530,8 @@ impl FrameRecords {
 
     pub(crate) fn push_input_handler(&mut self, handler: PlatformInputHandler) {
         let after = self.records[self.current].paint_children.len() as u32;
-        Self::sparse_entry(&mut self.input_handlers, self.current).push((after, Some(handler)));
+        Self::sparse_entry(&mut self.input_handlers, self.current)
+            .push((after, CheckoutSlot::Present(handler)));
     }
 
     pub(crate) fn push_cursor_style(&mut self, request: CursorStyleRequest) {
@@ -695,13 +720,15 @@ impl FrameRecords {
                 .drain(checkpoint.touched_states_in_tx..),
         );
 
-        // Free only records freshly allocated during the aborted transaction.
-        let newly_allocated: Vec<_> = self
+        // Free only records freshly allocated during the aborted transaction without recursing
+        // into `prepaint_children`: any newly allocated descendant is already in `allocated_in_tx`,
+        // while any reused descendant belongs to `reused_in_tx` and must remain intact.
+        let newly_allocated: SmallVec<[FrameRecordId; 8]> = self
             .allocated_in_tx
             .drain(checkpoint.allocated_in_tx..)
             .collect();
         for new_id in newly_allocated {
-            self.remove_record_recursive(new_id, false, false, &mut freed);
+            self.remove_record_single(new_id, false, &mut freed, None);
         }
 
         if self.tx_depth == 0 {
@@ -859,9 +886,7 @@ impl FrameRecords {
             return requests;
         }
         let _ = self.walk_sparse_prepaint_rev(self.root, &self.tooltip_requests, &mut |req| {
-            if let Some(req) = req {
-                requests.push(req.clone());
-            }
+            requests.push(req.clone());
             ControlFlow::Continue(())
         });
         requests
@@ -887,7 +912,7 @@ impl FrameRecords {
         }
         let mut found = None;
         let _ = self.walk_sparse_paint_rev(self.root, &self.input_handlers, &mut |id, ix, slot| {
-            if slot.is_some() {
+            if slot.is_present() {
                 found = Some((id, ix));
                 ControlFlow::Break(())
             } else {
@@ -900,7 +925,7 @@ impl FrameRecords {
             .get_mut(record_id)?
             .get_mut(ix)?
             .1
-            .take()
+            .checkout()
     }
 
     /// Returns a previously taken input handler back to its owning record if that record
@@ -913,9 +938,8 @@ impl FrameRecords {
             .input_handlers
             .get_mut(record_id)
             .and_then(|entries| entries.get_mut(ix))
-            && slot.is_none()
         {
-            *slot = Some(handler);
+            slot.restore(handler);
         }
     }
 
@@ -1070,10 +1094,7 @@ impl FrameRecords {
     pub(crate) fn take_mouse_listeners(
         &mut self,
         id: FrameRecordId,
-    ) -> Option<(
-        Vec<Option<AnyMouseListener>>,
-        SmallVec<[(FrameRecordId, usize); 8]>,
-    )> {
+    ) -> Option<(Vec<AnyMouseListener>, SmallVec<[(FrameRecordId, usize); 8]>)> {
         let record = self.records.get_mut(id)?;
         let children = record
             .paint_children
@@ -1086,7 +1107,7 @@ impl FrameRecords {
     pub(crate) fn restore_mouse_listeners(
         &mut self,
         id: FrameRecordId,
-        listeners: Vec<Option<AnyMouseListener>>,
+        listeners: Vec<AnyMouseListener>,
     ) {
         if let Some(record) = self.records.get_mut(id) {
             record.mouse_listeners = listeners;
@@ -1094,25 +1115,21 @@ impl FrameRecords {
     }
 
     #[cfg(test)]
-    pub(crate) fn dispatch_nodes_in_order(&self) -> Vec<DispatchNodeId> {
+    pub(crate) fn live_dispatch_nodes(&self) -> Vec<DispatchNodeId> {
         let mut out = Vec::new();
-        self.collect_dispatch_nodes_in_order(self.root, &mut out);
+        self.collect_live_dispatch_nodes(self.root, &mut out);
         out
     }
 
     #[cfg(test)]
-    fn collect_dispatch_nodes_in_order(&self, id: FrameRecordId, out: &mut Vec<DispatchNodeId>) {
+    fn collect_live_dispatch_nodes(&self, id: FrameRecordId, out: &mut Vec<DispatchNodeId>) {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        let mut start = 0;
+        out.extend_from_slice(&record.dispatch_nodes);
         for child in &record.prepaint_children {
-            let end = (child.dispatch_node_offset as usize).min(record.dispatch_nodes.len());
-            out.extend_from_slice(&record.dispatch_nodes[start..end]);
-            self.collect_dispatch_nodes_in_order(child.record, out);
-            start = end;
+            self.collect_live_dispatch_nodes(child.record, out);
         }
-        out.extend_from_slice(&record.dispatch_nodes[start..]);
     }
 
     #[cfg(test)]
@@ -1136,10 +1153,6 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return 0;
         };
-        assert!(
-            record.mouse_listeners.iter().all(Option::is_some),
-            "missing mouse listener"
-        );
         let mut count = record.mouse_listeners.len();
         for child in &record.paint_children {
             count += self.count_record_mouse_listeners(child.record);
@@ -1153,8 +1166,8 @@ impl FrameRecords {
         if self.tooltip_requests.is_empty() {
             return out;
         }
-        self.walk_sparse_prepaint(self.root, &self.tooltip_requests, &mut |_, req| {
-            out.push(req.is_some());
+        self.walk_sparse_prepaint(self.root, &self.tooltip_requests, &mut |_, _| {
+            out.push(true);
         });
         out
     }
@@ -1166,7 +1179,7 @@ impl FrameRecords {
             return out;
         }
         let _ = self.walk_sparse_paint_rev(self.root, &self.input_handlers, &mut |_, _, slot| {
-            out.push(slot.is_some());
+            out.push(slot.is_present());
             ControlFlow::Continue(())
         });
         out.reverse();
@@ -1182,5 +1195,79 @@ impl FrameRecords {
         });
         out.reverse();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_preserves_reused_child_inside_newly_allocated_parent() {
+        let mut records = FrameRecords::default();
+
+        // Frame 1: root -> reused_child (painted so it is reusable).
+        let prev_root = records.begin_frame();
+        let reused_child = records.begin_prepaint();
+        records.end_prepaint();
+        records.begin_paint(reused_child);
+        records.end_paint();
+        let mut freed = FreedRecords::default();
+        records.finish_frame(prev_root, &mut freed);
+        assert!(records.is_reusable(reused_child));
+
+        // Frame 2: inside a transaction, allocate a fresh mid record that reuses `reused_child`,
+        // then roll back. `new_mid` must be freed while `reused_child` stays alive and reusable.
+        let prev_root = records.begin_frame();
+        let checkpoint = records.checkpoint();
+        let new_mid = records.begin_prepaint();
+        records.reuse_prepaint(reused_child);
+        records.end_prepaint();
+
+        let _rolled_back = records.rollback_checkpoint(checkpoint);
+        assert!(records.get(new_mid).is_none());
+        assert!(records.is_reusable(reused_child));
+
+        // Re-attaching `reused_child` on the retry keeps it alive past `finish_frame`.
+        records.reuse_prepaint(reused_child);
+        freed.clear();
+        records.finish_frame(prev_root, &mut freed);
+        assert!(records.is_reusable(reused_child));
+
+        // Frame 3: inside another transaction, reuse `reused_child` and roll back WITHOUT
+        // re-attaching on retry. Its rewound `last_used_frame` must allow `finish_frame` to sweep it.
+        let prev_root = records.begin_frame();
+        let checkpoint = records.checkpoint();
+        records.reuse_prepaint(reused_child);
+        let _rolled_back = records.rollback_checkpoint(checkpoint);
+        assert!(records.is_reusable(reused_child));
+
+        freed.clear();
+        records.finish_frame(prev_root, &mut freed);
+        assert!(records.get(reused_child).is_none());
+    }
+
+    #[test]
+    fn finish_frame_sweeps_deep_tree_iteratively() {
+        let mut records = FrameRecords::default();
+        let prev_root = records.begin_frame();
+        const DEPTH: usize = 2_000;
+        let mut ids = Vec::with_capacity(DEPTH);
+        for _ in 0..DEPTH {
+            ids.push(records.begin_prepaint());
+        }
+        for _ in 0..DEPTH {
+            records.end_prepaint();
+        }
+        let mut freed = FreedRecords::default();
+        records.finish_frame(prev_root, &mut freed);
+
+        // Next frame reuses nothing: all 2,000 nested records are swept cleanly.
+        let prev_root = records.begin_frame();
+        freed.clear();
+        records.finish_frame(prev_root, &mut freed);
+        for id in ids {
+            assert!(records.get(id).is_none());
+        }
     }
 }
