@@ -2157,9 +2157,12 @@ impl Interactivity {
                                         .bounds
                                         .intersect(&hitbox.content_mask.bounds)
                                         .contains(&window.mouse_position());
-                                    window
-                                        .prepaint_group_hover
-                                        .push((group.clone(), contains_mouse));
+                                    let depth = window.rendered_frame.records.depth() as u32;
+                                    window.prepaint_group_hover.push((
+                                        group.clone(),
+                                        depth,
+                                        contains_mouse,
+                                    ));
                                     true
                                 } else {
                                     false
@@ -3491,12 +3494,21 @@ impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
     fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<GroupHitbox> {
-        let (hitbox_id, push_depth, contains_mouse) = cx
+        let Some((hitbox_id, push_depth, contains_mouse)) = cx
             .default_global::<Self>()
             .0
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .copied()?;
+            .copied()
+        else {
+            if window.invalidator.is_paint() {
+                window
+                    .rendered_frame
+                    .records
+                    .record_missing_outer_group(name);
+            }
+            return None;
+        };
         if window.rendered_frame.records.depth() > push_depth {
             let was_hovered = hitbox_id.is_hovered(window);
             let cell = window.rendered_frame.records.bind_outer_group(

@@ -317,6 +317,10 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    pub(crate) fn is_paint(&self) -> bool {
+        matches!(self.inner.borrow().draw_phase, DrawPhase::Paint)
+    }
+
     #[track_caller]
     pub(crate) fn debug_assert_paint(&self) {
         debug_assert!(
@@ -1239,7 +1243,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
-    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, bool); 2]>,
+    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -4566,18 +4570,13 @@ impl Window {
                 self.prepaint_group_hover
                     .iter()
                     .rev()
-                    .find(|(group, _)| group == name)
-                    .map(|(_, contains_mouse)| *contains_mouse)
+                    .find(|(group, _, _)| group == name)
+                    .map(|(_, depth, contains_mouse)| (*depth, *contains_mouse))
             },
         )
     }
 
-    pub(super) fn rebind_reused_outer_groups(
-        &mut self,
-        id: FrameRecordId,
-        entity_id: EntityId,
-        cx: &App,
-    ) {
+    pub(super) fn rebind_reused_outer_groups(&mut self, id: FrameRecordId, cx: &App) {
         let cur_depth = self.rendered_frame.records.depth() as u32;
         let mut hover_changed = false;
         let mut min_outer_depth: Option<u32> = None;
@@ -4589,7 +4588,10 @@ impl Window {
                     min_outer_depth =
                         Some(min_outer_depth.map_or(push_depth, |min| min.min(push_depth)));
                 }
-                if let Some(hitbox_id) = crate::elements::GroupHitboxes::current_hitbox(name, cx) {
+                if let Some(cell) = cell
+                    && let Some(hitbox_id) =
+                        crate::elements::GroupHitboxes::current_hitbox(name, cx)
+                {
                     cell.set(hitbox_id);
                     if hitbox_id.is_hovered(self) != was_hovered {
                         hover_changed = true;
@@ -4603,7 +4605,6 @@ impl Window {
                 .mark_ancestors_have_outer_groups(depth as usize);
         }
         if hover_changed {
-            self.mark_view_dirty(entity_id);
             self.request_animation_frame();
         }
     }
@@ -7520,7 +7521,7 @@ impl Window {
     pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action(action, &self.rendered_frame.dispatch_tree.context_stack)
+            .bindings_for_action(action, &self.context_stack())
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
@@ -7528,10 +7529,7 @@ impl Window {
     pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action(
-                action,
-                &self.rendered_frame.dispatch_tree.context_stack,
-            )
+            .highest_precedence_binding_for_action(action, &self.context_stack())
     }
 
     /// Returns the key bindings for an action in a context.
@@ -12525,16 +12523,36 @@ mod tests {
         root.update(win_cx, |_, cx| cx.notify());
         win_cx.run_until_parked();
 
-        // Focused window: prepaint-time queries still see the committed frame's focus chain and context.
+        // Focused window: render- and prepaint-time queries still see the committed frame's
+        // focus chain, key context, and context-scoped keybindings.
+        crate::actions!(dispatch_query_test, [ScopedAction]);
+        cx.update(|cx| {
+            cx.bind_keys([crate::KeyBinding::new(
+                "ctrl-k",
+                ScopedAction,
+                Some("ParentCtx"),
+            )]);
+        });
         let saw_contains_focused = Rc::new(Cell::new(false));
         let saw_context = Rc::new(Cell::new(false));
+        let saw_bindings = Rc::new(Cell::new(false));
         let (focused_root, focused_cx) = cx.add_window_view({
-            let (saw_contains, saw_context) = (saw_contains_focused.clone(), saw_context.clone());
+            let (saw_contains, saw_context, saw_bindings) = (
+                saw_contains_focused.clone(),
+                saw_context.clone(),
+                saw_bindings.clone(),
+            );
             move |window, cx| {
                 let parent_focus = cx.focus_handle();
                 let child_focus = cx.focus_handle();
                 window.focus(&child_focus, cx);
-                FnView(Box::new(move |_, _| {
+                FnView(Box::new(move |window, _| {
+                    saw_bindings.set(
+                        !window.bindings_for_action(&ScopedAction).is_empty()
+                            && window
+                                .highest_precedence_binding_for_action(&ScopedAction)
+                                .is_some(),
+                    );
                     let (pf, sc, sctx) = (
                         parent_focus.clone(),
                         saw_contains.clone(),
@@ -12565,6 +12583,7 @@ mod tests {
         focused_cx.run_until_parked();
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
+        assert!(saw_bindings.get());
     }
 
     #[gpui::test]
@@ -12717,11 +12736,15 @@ mod tests {
     fn nested_cached_child_updates_when_ancestor_group_changes(cx: &mut TestAppContext) {
         let child_renders = Rc::new(Cell::new(0));
         let unrelated_renders = Rc::new(Cell::new(0));
+        let has_group = Rc::new(Cell::new(false));
+        let cache_parent = Rc::new(Cell::new(true));
         let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (_, cx) = cx.add_window_view({
-            let (child_renders, unrelated_renders, parent_holder) = (
+        let (root, cx) = cx.add_window_view({
+            let (child_renders, unrelated_renders, has_group, cache_parent, parent_holder) = (
                 child_renders.clone(),
                 unrelated_renders.clone(),
+                has_group.clone(),
+                cache_parent.clone(),
                 parent_holder.clone(),
             );
             move |_, cx| {
@@ -12738,21 +12761,29 @@ mod tests {
                     div().size(px(10.)).into_any_element()
                 });
                 let parent = fn_view(cx, move |_, _| {
-                    div()
-                        .size(px(40.))
-                        .group("g")
-                        .child(cached_box(&child, 20.))
+                    let mut el = div().size(px(40.));
+                    if has_group.get() {
+                        el = el.group("g");
+                    }
+                    el.child(cached_box(&child, 20.))
                         .child(cached_box(&unrelated, 10.))
                         .into_any_element()
                 });
                 *parent_holder.borrow_mut() = Some(parent.clone());
-                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+                FnView(Box::new(move |_, _| {
+                    if cache_parent.get() {
+                        cached_box(&parent, 40.)
+                    } else {
+                        div().size(px(40.)).child(parent.clone()).into_any_element()
+                    }
+                }))
             }
         });
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
         cx.run_until_parked();
-        let child_renders_before = child_renders.get();
 
+        // 1. Absent -> present: adding `.group("g")` on the parent invalidates `child` so it binds.
+        has_group.set(true);
         parent_holder
             .borrow()
             .clone()
@@ -12760,7 +12791,31 @@ mod tests {
             .update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(unrelated_renders.get(), 1);
-        assert_eq!(child_renders.get(), child_renders_before);
+        let child_renders_after_bind = child_renders.get();
+
+        // 2. Parent redraws with a fresh group HitboxId: `child` reuses & rebinds in place.
+        parent_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(unrelated_renders.get(), 1);
+        assert_eq!(child_renders.get(), child_renders_after_bind);
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::blue().into()
+        );
+
+        // 3. Cached -> uncached parent at identical bounds: `child` still rebinds its listener.
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
+        cx.run_until_parked();
+        cache_parent.set(false);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
         cx.run_until_parked();

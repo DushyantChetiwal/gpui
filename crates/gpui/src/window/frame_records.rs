@@ -103,12 +103,14 @@ impl FreedRecords {
     }
 }
 
-/// Link to an ancestor `.group(...)` hitbox read by a cached record, rebound on reuse
-/// so reused mouse listeners observe the ancestor's live [`HitboxId`].
+/// Link to an ancestor `.group(...)` hitbox (or an absent group name) read by a cached
+/// record, validated in prepaint and rebound on reuse so reused listeners observe live hitboxes.
 pub(crate) struct OuterGroupBinding {
     name: SharedString,
-    hitbox: Rc<Cell<HitboxId>>,
-    push_depth: u32,
+    /// `None` when no matching group existed at paint time (invalidates if an ancestor adds it).
+    hitbox: Option<Rc<Cell<HitboxId>>>,
+    /// Ancestor record steps above this record (`u32::MAX` for absent groups).
+    ancestor_levels: u32,
     was_containing_mouse: bool,
     was_hovered: bool,
 }
@@ -261,30 +263,46 @@ impl FrameRecords {
         was_containing_mouse: bool,
         was_hovered: bool,
     ) -> Rc<Cell<HitboxId>> {
-        if let Some(record) = self.records.get_mut(self.current) {
-            record.has_outer_groups = true;
-        }
-        for &ancestor in &self.open[push_depth + 1..] {
-            if let Some(record) = self.records.get_mut(ancestor) {
-                record.has_outer_groups = true;
-            }
-        }
+        let ancestor_levels = (self.open.len() - push_depth) as u32;
+        self.mark_ancestors_have_outer_groups(push_depth);
         let bindings = Self::sparse_entry(&mut self.outer_groups, self.current);
         if let Some(existing) = bindings
             .iter()
-            .find(|b| b.name == *name && b.push_depth == push_depth as u32)
+            .find(|b| b.name == *name && b.ancestor_levels == ancestor_levels)
+            && let Some(hitbox) = &existing.hitbox
         {
-            return existing.hitbox.clone();
+            return hitbox.clone();
         }
         let hitbox = Rc::new(Cell::new(hitbox_id));
         bindings.push(OuterGroupBinding {
             name: name.clone(),
-            hitbox: hitbox.clone(),
-            push_depth: push_depth as u32,
+            hitbox: Some(hitbox.clone()),
+            ancestor_levels,
             was_containing_mouse,
             was_hovered,
         });
         hitbox
+    }
+
+    pub(crate) fn record_missing_outer_group(&mut self, name: &SharedString) {
+        if self.open.is_empty() {
+            return;
+        }
+        self.mark_ancestors_have_outer_groups(0);
+        let bindings = Self::sparse_entry(&mut self.outer_groups, self.current);
+        if bindings
+            .iter()
+            .any(|b| b.name == *name && b.hitbox.is_none())
+        {
+            return;
+        }
+        bindings.push(OuterGroupBinding {
+            name: name.clone(),
+            hitbox: None,
+            ancestor_levels: u32::MAX,
+            was_containing_mouse: false,
+            was_hovered: false,
+        });
     }
 
     pub(crate) fn outer_groups_match(
@@ -292,7 +310,18 @@ impl FrameRecords {
         id: FrameRecordId,
         cur_depth: u32,
         is_prev_hovered: &impl Fn(HitboxId) -> bool,
-        lookup: &impl Fn(&SharedString) -> Option<bool>,
+        lookup: &impl Fn(&SharedString) -> Option<(u32, bool)>,
+    ) -> bool {
+        self.outer_groups_match_at(id, cur_depth, 0, is_prev_hovered, lookup)
+    }
+
+    fn outer_groups_match_at(
+        &self,
+        id: FrameRecordId,
+        cur_depth: u32,
+        rel_depth: u32,
+        is_prev_hovered: &impl Fn(HitboxId) -> bool,
+        lookup: &impl Fn(&SharedString) -> Option<(u32, bool)>,
     ) -> bool {
         let Some(record) = self.records.get(id) else {
             return false;
@@ -302,16 +331,32 @@ impl FrameRecords {
         }
         if let Some(bindings) = self.outer_groups.get(id) {
             for binding in bindings {
-                if binding.push_depth <= cur_depth
-                    && (is_prev_hovered(binding.hitbox.get()) != binding.was_hovered
-                        || lookup(&binding.name) != Some(binding.was_containing_mouse))
-                {
+                if binding.ancestor_levels <= rel_depth {
+                    continue;
+                }
+                if let Some(hitbox) = &binding.hitbox {
+                    let expected_depth =
+                        (cur_depth + 1 + rel_depth).checked_sub(binding.ancestor_levels);
+                    if is_prev_hovered(hitbox.get()) != binding.was_hovered
+                        || expected_depth.is_none_or(|depth| {
+                            lookup(&binding.name) != Some((depth, binding.was_containing_mouse))
+                        })
+                    {
+                        return false;
+                    }
+                } else if lookup(&binding.name).is_some() {
                     return false;
                 }
             }
         }
         for child in &record.prepaint_children {
-            if !self.outer_groups_match(child.record, cur_depth, is_prev_hovered, lookup) {
+            if !self.outer_groups_match_at(
+                child.record,
+                cur_depth,
+                rel_depth + 1,
+                is_prev_hovered,
+                lookup,
+            ) {
                 return false;
             }
         }
@@ -322,7 +367,17 @@ impl FrameRecords {
         &self,
         id: FrameRecordId,
         cur_depth: u32,
-        rebind: &mut impl FnMut(&SharedString, &Cell<HitboxId>, bool, u32),
+        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, bool, u32),
+    ) {
+        self.rebind_outer_groups_at(id, cur_depth, 0, rebind);
+    }
+
+    fn rebind_outer_groups_at(
+        &self,
+        id: FrameRecordId,
+        cur_depth: u32,
+        rel_depth: u32,
+        rebind: &mut impl FnMut(&SharedString, Option<&Cell<HitboxId>>, bool, u32),
     ) {
         let Some(record) = self.records.get(id) else {
             return;
@@ -332,18 +387,20 @@ impl FrameRecords {
         }
         if let Some(bindings) = self.outer_groups.get(id) {
             for binding in bindings {
-                if binding.push_depth <= cur_depth {
+                if binding.ancestor_levels > rel_depth {
+                    let provider_depth =
+                        (cur_depth + 1 + rel_depth).saturating_sub(binding.ancestor_levels);
                     rebind(
                         &binding.name,
-                        &binding.hitbox,
+                        binding.hitbox.as_deref(),
                         binding.was_hovered,
-                        binding.push_depth,
+                        provider_depth,
                     );
                 }
             }
         }
         for child in &record.paint_children {
-            self.rebind_outer_groups(child.record, cur_depth, rebind);
+            self.rebind_outer_groups_at(child.record, cur_depth, rel_depth + 1, rebind);
         }
     }
 

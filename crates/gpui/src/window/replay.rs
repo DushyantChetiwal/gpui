@@ -147,7 +147,7 @@ impl Window {
                             &mut recording.prepaint_layouts,
                             &mut recording.paint_layouts,
                         );
-                        window.rebind_reused_outer_groups(recording.record, entity_id, cx);
+                        window.rebind_reused_outer_groups(recording.record, cx);
                         if recording.cache_key.opacity_bits != opacity_bits {
                             window.request_animation_frame();
                         }
