@@ -21,8 +21,10 @@ use crate::{
     key_dispatch::DispatchNodeId,
     scene::{PaintOperation, Primitive, SpriteAnimation, collapse_flat_layer},
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
+
+type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
 use std::{mem, ops::ControlFlow};
 
@@ -146,20 +148,16 @@ pub(crate) struct FrameRecords {
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
     // Items that must interleave with children store `after_child` = parent's child count
     // at insertion time.
-    tooltip_requests:
-        SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, Option<TooltipRequest>); 1]>>,
-    deferred_draws: SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, DeferredDrawId); 1]>>,
-    input_handlers:
-        SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, Option<PlatformInputHandler>); 1]>>,
-    cursor_styles: SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, CursorStyleRequest); 1]>>,
-    tab_stops: SparseSecondaryMap<FrameRecordId, Vec<(u32, TabStopOperation)>>,
-    painted_images: SparseSecondaryMap<FrameRecordId, SmallVec<[ImageTileKey; 2]>>,
-    window_control_hitboxes:
-        SparseSecondaryMap<FrameRecordId, SmallVec<[(WindowControlArea, HitboxId); 1]>>,
-    native_view_hitboxes:
-        SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
+    tooltip_requests: SparseMap<SmallVec<[(u32, Option<TooltipRequest>); 1]>>,
+    deferred_draws: SparseMap<SmallVec<[(u32, DeferredDrawId); 1]>>,
+    input_handlers: SparseMap<SmallVec<[(u32, Option<PlatformInputHandler>); 1]>>,
+    cursor_styles: SparseMap<SmallVec<[(u32, CursorStyleRequest); 1]>>,
+    tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
+    painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
+    window_control_hitboxes: SparseMap<SmallVec<[(WindowControlArea, HitboxId); 1]>>,
+    native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     #[cfg(any(test, feature = "test-support"))]
-    debug_bounds: SparseSecondaryMap<FrameRecordId, Vec<(String, Bounds<Pixels>)>>,
+    debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
 }
 
 impl Default for FrameRecords {
@@ -180,16 +178,16 @@ impl Default for FrameRecords {
             reused_in_tx: Vec::new(),
             touched_states_in_tx: Vec::new(),
             taken_input_handler: None,
-            tooltip_requests: SparseSecondaryMap::new(),
-            deferred_draws: SparseSecondaryMap::new(),
-            input_handlers: SparseSecondaryMap::new(),
-            cursor_styles: SparseSecondaryMap::new(),
-            tab_stops: SparseSecondaryMap::new(),
-            painted_images: SparseSecondaryMap::new(),
-            window_control_hitboxes: SparseSecondaryMap::new(),
-            native_view_hitboxes: SparseSecondaryMap::new(),
+            tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
+            deferred_draws: SparseMap::with_hasher(FxBuildHasher),
+            input_handlers: SparseMap::with_hasher(FxBuildHasher),
+            cursor_styles: SparseMap::with_hasher(FxBuildHasher),
+            tab_stops: SparseMap::with_hasher(FxBuildHasher),
+            painted_images: SparseMap::with_hasher(FxBuildHasher),
+            window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
+            native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: SparseSecondaryMap::new(),
+            debug_bounds: SparseMap::with_hasher(FxBuildHasher),
         }
     }
 }
@@ -306,20 +304,38 @@ impl FrameRecords {
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
         freed.layout_scopes.append(&mut record.layout_scopes);
-        if let Some(mut draws) = self.deferred_draws.remove(id) {
+        if !self.deferred_draws.is_empty()
+            && let Some(mut draws) = self.deferred_draws.remove(id)
+        {
             freed
                 .deferred_draws
                 .extend(draws.drain(..).map(|(_, dd)| dd));
         }
-        self.tooltip_requests.remove(id);
-        self.input_handlers.remove(id);
-        self.cursor_styles.remove(id);
-        self.tab_stops.remove(id);
-        self.painted_images.remove(id);
-        self.window_control_hitboxes.remove(id);
-        self.native_view_hitboxes.remove(id);
+        if !self.tooltip_requests.is_empty() {
+            self.tooltip_requests.remove(id);
+        }
+        if !self.input_handlers.is_empty() {
+            self.input_handlers.remove(id);
+        }
+        if !self.cursor_styles.is_empty() {
+            self.cursor_styles.remove(id);
+        }
+        if !self.tab_stops.is_empty() {
+            self.tab_stops.remove(id);
+        }
+        if !self.painted_images.is_empty() {
+            self.painted_images.remove(id);
+        }
+        if !self.window_control_hitboxes.is_empty() {
+            self.window_control_hitboxes.remove(id);
+        }
+        if !self.native_view_hitboxes.is_empty() {
+            self.native_view_hitboxes.remove(id);
+        }
         #[cfg(any(test, feature = "test-support"))]
-        self.debug_bounds.remove(id);
+        if !self.debug_bounds.is_empty() {
+            self.debug_bounds.remove(id);
+        }
 
         let children: SmallVec<[FrameRecordId; 8]> = record
             .prepaint_children
@@ -456,10 +472,7 @@ impl FrameRecords {
     // --- Recording helpers for sparse rare lanes ---
 
     #[inline]
-    fn sparse_entry<T: Default>(
-        map: &mut SparseSecondaryMap<FrameRecordId, T>,
-        id: FrameRecordId,
-    ) -> &mut T {
+    fn sparse_entry<T: Default>(map: &mut SparseMap<T>, id: FrameRecordId) -> &mut T {
         map.entry(id)
             .expect("current record must exist")
             .or_default()
@@ -719,7 +732,7 @@ impl FrameRecords {
     fn walk_sparse_prepaint<'a, T: 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, T); 1]>>,
+        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
         visit: &mut impl FnMut(FrameRecordId, &'a T),
     ) {
         let Some(record) = self.records.get(id) else {
@@ -745,7 +758,7 @@ impl FrameRecords {
     fn walk_paint_sparse<'a, C: 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseSecondaryMap<FrameRecordId, C>,
+        map: &'a SparseMap<C>,
         visit: &mut impl FnMut(&'a C),
     ) {
         let Some(record) = self.records.get(id) else {
@@ -763,7 +776,7 @@ impl FrameRecords {
     fn walk_sparse_prepaint_rev<'a, T: 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, T); 1]>>,
+        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
         visit: &mut impl FnMut(&'a T) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
@@ -788,7 +801,7 @@ impl FrameRecords {
     fn walk_sparse_paint_rev<'a, T: 'a>(
         &'a self,
         id: FrameRecordId,
-        map: &'a SparseSecondaryMap<FrameRecordId, SmallVec<[(u32, T); 1]>>,
+        map: &'a SparseMap<SmallVec<[(u32, T); 1]>>,
         visit: &mut impl FnMut(FrameRecordId, usize, &'a T) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
@@ -895,7 +908,11 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        let entries = self.tab_stops.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let entries = self
+            .tab_stops
+            .get(id)
+            .map(SmallVec::as_slice)
+            .unwrap_or(&[]);
         let mut entry_ix = 0;
         for (child_ix, child) in record.paint_children.iter().enumerate() {
             while let Some((after, op)) = entries.get(entry_ix)

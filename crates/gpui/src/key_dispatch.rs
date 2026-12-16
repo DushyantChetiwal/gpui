@@ -239,22 +239,22 @@ impl DispatchTree {
         self.root_node = None;
     }
 
-    fn allocate_node(&mut self, node: DispatchNode) -> DispatchNodeId {
+    fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
         if let Some(index) = self.free_nodes.pop() {
-            self.nodes[index] = node;
+            self.nodes[index].parent = parent;
             DispatchNodeId(index)
         } else {
-            self.nodes.push(node);
+            self.nodes.push(DispatchNode {
+                parent,
+                ..Default::default()
+            });
             DispatchNodeId(self.nodes.len() - 1)
         }
     }
 
     pub(crate) fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
-        let node_id = self.allocate_node(DispatchNode {
-            parent,
-            ..Default::default()
-        });
+        let node_id = self.allocate_node(parent);
         if self.root_node.is_none() {
             self.root_node = Some(node_id);
         }
@@ -358,7 +358,13 @@ impl DispatchTree {
             {
                 self.view_node_ids.remove(&view_id);
             }
-            *node = DispatchNode::default();
+            node.key_listeners.clear();
+            node.action_listeners.clear();
+            node.modifiers_changed_listeners.clear();
+            node.context = None;
+            node.focus_id = None;
+            node.view_id = None;
+            node.parent = None;
             self.free_nodes.push(id.0);
         }
     }
