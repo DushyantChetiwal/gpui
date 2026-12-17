@@ -66,6 +66,8 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// Cloned into every open [`gpui::HeadlessWindow`], so its count tells whether headless windows exist.
+    headless_window_lease: Rc<()>,
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -287,6 +289,7 @@ impl WindowsPlatform {
             window_resources,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            headless_window_lease: Rc::new(()),
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -527,6 +530,11 @@ impl Platform for WindowsPlatform {
                 Ok(())
             }
             WindowingRequest::Windowed(_) if windowed => Err(anyhow!("already windowed")),
+            WindowingRequest::Windowed(_) if Rc::strong_count(&self.headless_window_lease) > 1 => {
+                Err(anyhow!(
+                    "close headless windows before switching to windowed mode"
+                ))
+            }
             WindowingRequest::Windowed(environment) => {
                 check_can_show_windows(&environment).and_then(|()| self.attach_gpu())
             }
@@ -535,6 +543,10 @@ impl Platform for WindowsPlatform {
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         self.is_windowed().then(GraphicalEnvironment::detect)
+    }
+
+    fn compositor_name(&self) -> &'static str {
+        if self.is_windowed() { "" } else { "headless" }
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>) {
@@ -628,6 +640,12 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
+        if !self.is_windowed() {
+            return Ok(Box::new(gpui::HeadlessWindow::new(
+                options,
+                Some(self.headless_window_lease.clone()),
+            )));
+        }
         let graphics = self
             .inner
             .state

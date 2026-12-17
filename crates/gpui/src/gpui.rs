@@ -238,7 +238,7 @@ pub use platform::{
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
     DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily, GraphicalEnvironment,
-    HeadlessAtlas, InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
+    HeadlessAtlas, HeadlessWindow, InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
     KeybindingKeystroke, Keystroke, KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuItem,
     Modifiers, NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform,
     PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
