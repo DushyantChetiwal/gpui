@@ -1,9 +1,7 @@
 use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
-#[cfg(any(test, gpui_leak_detection))]
-use gpui_util::collections::FxHashMap;
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use slotmap::{KeyData, SecondaryMap, SlotMap};
 use std::{
@@ -58,6 +56,18 @@ pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     accessed_entities: RefCell<AccessedEntities>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
+    entity_types: FxHashMap<TypeId, LiveEntityType>,
+}
+
+/// How many entities of one type are alive, for diagnosing memory growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveEntityType {
+    /// The type's name, as given by [`std::any::type_name`].
+    pub name: &'static str,
+    /// The bytes each entity takes inline, before anything it allocates.
+    pub inline_size: usize,
+    /// How many are alive.
+    pub count: usize,
 }
 
 /// The entities accessed during the current draw. An access is recorded only
@@ -111,6 +121,38 @@ impl EntityMap {
                     entity_handles: FxHashMap::default(),
                 },
             })),
+            entity_types: FxHashMap::default(),
+        }
+    }
+
+    /// How many entities of each type are alive, most numerous first.
+    /// Entities being updated right now are left out.
+    pub fn live_entity_counts(&self) -> Vec<LiveEntityType> {
+        let mut counts = FxHashMap::<TypeId, usize>::default();
+        for entity in self.entities.values() {
+            *counts.entry((**entity).type_id()).or_default() += 1;
+        }
+        let mut counts: Vec<_> = counts
+            .into_iter()
+            .filter_map(|(type_id, count)| {
+                let entity_type = self.entity_types.get(&type_id)?;
+                Some(LiveEntityType {
+                    count,
+                    ..*entity_type
+                })
+            })
+            .collect();
+        counts.sort_by(|left, right| right.count.cmp(&left.count).then(left.name.cmp(right.name)));
+        counts
+    }
+
+    /// Calls `f` with every live entity of type `T`, except any being updated
+    /// right now.
+    pub fn for_each_live_entity<T: 'static>(&self, mut f: impl FnMut(&T)) {
+        for entity in self.entities.values() {
+            if let Some(entity) = entity.downcast_ref::<T>() {
+                f(entity);
+            }
         }
     }
 
@@ -155,6 +197,13 @@ impl EntityMap {
             .get_mut()
             .innermost()
             .insert(slot.entity_id);
+        self.entity_types
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| LiveEntityType {
+                name: type_name::<T>(),
+                inline_size: mem::size_of::<T>(),
+                count: 0,
+            });
 
         let handle = slot.0;
         self.entities.insert(handle.entity_id, Box::new(entity));

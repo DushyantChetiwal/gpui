@@ -127,7 +127,7 @@ pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
     AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
-    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT,
+    GpuiBorrow, InputPreference, KeystrokeEvent, LiveEntityType, QuitMode, SHUTDOWN_TIMEOUT,
     SystemWindowTabController, WeakEntity,
 };
 #[doc(hidden)]
