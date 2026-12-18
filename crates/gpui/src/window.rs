@@ -2448,7 +2448,10 @@ impl Window {
             move |active| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
+                        let was_active = window.active.replace(active);
+                        if active && !was_active {
+                            cx.record_window_activation();
+                        }
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
@@ -6545,6 +6548,21 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        // Platforms may resend cursor positions during redraws or while a file drag is stationary.
+        let input_activity = match &event {
+            PlatformInput::MouseMove(event) => event.position != self.mouse_position,
+            PlatformInput::ModifiersChanged(event) => {
+                event.modifiers != self.modifiers || event.capslock != self.capslock
+            }
+            PlatformInput::FileDrop(FileDropEvent::Pending { position }) => {
+                *position != self.mouse_position
+            }
+            _ => true,
+        };
+        if input_activity {
+            cx.record_input_activity();
+        }
+
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();

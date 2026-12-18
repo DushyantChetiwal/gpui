@@ -202,6 +202,7 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
         window: &mut Window,
         cx: &mut App,
     ) {
+        cx.record_input_activity();
         self.view.update(cx, |view, cx| {
             view.replace_text_in_range(replacement_range, text, window, cx)
         });
@@ -215,6 +216,7 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
         window: &mut Window,
         cx: &mut App,
     ) {
+        cx.record_input_activity();
         self.view.update(cx, |view, cx| {
             view.replace_and_mark_text_in_range(
                 range_utf16,
@@ -232,6 +234,7 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        cx.record_input_activity();
         self.view
             .update(cx, |view, cx| view.paste(item, window, cx));
     }
@@ -275,6 +278,7 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
         window: &mut Window,
         cx: &mut App,
     ) {
+        cx.record_input_activity();
         self.view.update(cx, |view, cx| {
             view.set_selected_text_range(range_utf16, window, cx)
         })
